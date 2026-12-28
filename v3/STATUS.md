@@ -2,7 +2,13 @@
 
 **Next milestone — prove the shot with one approved fictional adult.** The current checkout has standalone experiments and an initial two-process GPU benchmark. It has no live audio-to-face driver, microphone conversation, streaming browser delivery or verified interruption at the speakers. The [V3 plan](../V3_ONE_AVATAR_PLAN.md) and [trial protocol](../docs/v3/TRIALS.md) define the exit criteria.
 
-## Voice B and motion review
+## Expressive B revision
+
+The user accepted the earlier B lip timing but found the face emotionally flat and the mouth opening too small. Review `v3/artifacts/expressive_b/voice_b.mp4` and `compare.mp4` in that folder (previous left, revision right). The visual gate remains open. Run `flock v3/.gpu.lock python3 -m v3.motion.directed --expressive` to reproduce the standalone take. The comparison is a separate local edit.
+
+This offline study preserves B's two recordings and all contact marks. It opens stressed vowels more, combines cheek lift and lower-lid narrowing during the amused aside, and directs a gaze shift and brow change around “actually, no”. It does not infer emotion or drive new dialogue. The original and revised master WAVs match byte for byte. Both new videos are 368 frames at 30 fps with equal stream durations. MediaPipe landmarks on decoded 512 px crops show p90 vertical lip gap (14 minus 13) rising from 8.45 to 13.86 px and peak from 12.23 to 19.15 px. All eight marked contacts remained within 0.25 px of closed in the revision. Peak frame-to-frame gap change also rose from 8.09 to 10.44 px, so check for snapping. Brow-to-eye spacing (mean vertical distance from 105/334 to 33/263) varied by 4.54 px between p10 and p90 versus 1.07 px previously. This measures movement, not perceived emotion. Twelve motion tests and Ruff passed.
+
+## Earlier voice B and motion review
 
 The user liked B and found the original voiced pilot's movement unnatural. Both final selections remain open. Watch `v3/artifacts/directed_b/voice_b.mp4` for B with the portrait, then `v3/artifacts/pilot_retake/compare.mp4` for the original technical voice with old and revised animation side by side. The original remains available for comparison.
 

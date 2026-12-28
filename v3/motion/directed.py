@@ -213,7 +213,84 @@ def oral_track(t, score):
     return curves
 
 
-def build_take() -> list[ControlState]:
+def direct_expression(
+    t: np.ndarray, angles: np.ndarray, curves: dict[str, np.ndarray]
+) -> None:
+    """Direct the two B lines independently of their fixed phone timing."""
+
+    def arc(*beats):
+        return sum(
+            strength * pulse(t, center, width) for center, width, strength in beats
+        )
+
+    # Open stressed vowels further than unstressed ones. Ease into each
+    # movement while retaining the original closure frame and silence.
+    jaw = curves["jaw"]
+    emphasis = arc(
+        (2.04, 0.17, 0.18),
+        (2.68, 0.16, 0.14),
+        (3.35, 0.16, 0.15),
+        (7.69, 0.21, 0.24),
+        (9.22, 0.19, 0.19),
+        (10.65, 0.22, 0.21),
+    )
+    opening = jaw * (1.32 + 0.65 * jaw + emphasis)
+    smoothed = gaussian_filter1d(opening, 0.022 * VIDEO_FPS)
+    curves["jaw"] = np.minimum(smoothed, 2 * jaw)
+    curves["spread"] *= 1.24
+    curves["round"] *= 1.19
+
+    # Conspiratorial aside -> disbelief at "actually read" -> amused release.
+    # Then a suggestion, reconsideration at "actually, no", and reassurance.
+    curves["brow_raise"] = arc(
+        (0.83, 0.31, 0.46),
+        (2.02, 0.26, 0.76),
+        (3.28, 0.21, 0.32),
+        (4.33, 0.32, 0.42),
+        (6.13, 0.33, 0.45),
+        (7.61, 0.20, 0.74),
+        (8.94, 0.32, 0.48),
+        (10.62, 0.24, 0.4),
+    )
+    curves["brow_furrow"] = arc(
+        (1.56, 0.18, 0.24), (2.91, 0.23, 0.19), (7.25, 0.21, 0.32), (8.31, 0.22, 0.4)
+    )
+    smile = arc(
+        (1.04, 0.39, 0.27),
+        (3.8, 0.31, 0.2),
+        (4.77, 0.51, 0.64),
+        (6.32, 0.45, 0.18),
+        (9.52, 0.41, 0.23),
+        (11.18, 0.56, 0.49),
+    )
+    # The cheek direction also parts the lips on this identity.
+    curves["cheek"] = (
+        smile * (0.48 + 0.52 * np.clip(jaw / 0.16, 0, 1)) * (1 - curves["seal"] / 0.32)
+    )
+    curves["squint"] = (smile * 0.69 + arc((1.59, 0.24, 0.22), (8.32, 0.2, 0.23))) * (
+        1 - curves["blink_l"]
+    )
+    curves["gaze_x"] += arc(
+        (0.49, 0.12, -0.14), (3.86, 0.14, 0.18), (7.61, 0.18, 0.19), (8.36, 0.13, -0.1)
+    )
+    curves["gaze_y"] += arc((3.84, 0.19, 0.12), (7.55, 0.21, -0.21))
+    angles[:, 0] += arc(
+        (1.25, 0.47, -0.79), (4.11, 0.38, 0.94), (7.67, 0.3, 1.22), (8.48, 0.19, -0.9)
+    )
+    angles[:, 1] += arc(
+        (2.01, 0.2, -0.71),
+        (2.48, 0.2, 0.78),
+        (4.45, 0.17, 0.68),
+        (7.62, 0.19, -0.95),
+        (8.34, 0.16, 0.67),
+        (10.71, 0.23, 0.8),
+    )
+    angles[:, 2] += arc(
+        (1.46, 0.46, -0.79), (4.77, 0.5, 0.9), (7.68, 0.38, -1.26), (10.95, 0.58, 0.84)
+    )
+
+
+def build_take(*, expressive: bool = False) -> list[ControlState]:
     t = (np.arange(FRAMES) + 0.5) / VIDEO_FPS
     pose = np.array(POSE)
     angles = PchipInterpolator(pose[:, 0], pose[:, 1:])(t)
@@ -235,6 +312,8 @@ def build_take() -> list[ControlState]:
         brow_raise=0.105 * pulse(t, 2.0, 0.235) + 0.13 * pulse(t, 7.68, 0.25),
         cheek=0.12 * pulse(t, 4.84, 0.46) + 0.075 * pulse(t, 11.45, 0.35),
     )
+    if expressive:
+        direct_expression(t, angles, curves)
     return [
         ControlState(
             yaw_deg=float(y),
@@ -243,7 +322,7 @@ def build_take() -> list[ControlState]:
             controls={k: float(v[i]) for k, v in curves.items()},
             breath_phase_rad=float(1.35 * t[i]),
             frame_id=i,
-            label="directed_b",
+            label="expressive_b" if expressive else "directed_b",
         )
         for i, (y, p, r) in enumerate(angles)
     ]
@@ -377,12 +456,22 @@ def main():
     )
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--expressive", action="store_true", help="Render the expressive B alternative"
+    )
+    mode.add_argument(
         "--retake", action="store_true", help="Use the original technical pilot WAV"
     )
     args = parser.parse_args()
     root = Path("v3/artifacts")
-    out = root / ("pilot_retake" if args.retake else "directed_b")
+    out = root / (
+        "pilot_retake"
+        if args.retake
+        else "expressive_b"
+        if args.expressive
+        else "directed_b"
+    )
     out.mkdir(exist_ok=True)
     if args.retake:
         audio = root / "voiced_pilot/voiced_pilot_audio_48k.wav"
@@ -395,7 +484,7 @@ def main():
     else:
         audio = out / "master.wav"
         assemble_wav(root / "voice_audition/pilot_v1/blind/part1_voices/voice_b", audio)
-        track = build_take()
+        track = build_take(expressive=args.expressive)
     manifest = load_manifest(Path("v3/character/manifest.json"))
     pack = load_vetted_character_pack(manifest, Path.cwd())
     cal = CalibrationPack.load(root / "r1/rotation_final/calibration.json")
