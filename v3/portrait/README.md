@@ -80,8 +80,13 @@ python3 -m v3.portrait.render --preflight-only --manifest v3/character/manifest.
    simple collar, stable soft room backdrop) plus `clean_backdrop.png` and `subject_matte.png`.
 2. Review the still at 100% and normal call size, confirm provenance and non-replication,
    and save immutable files under `v3/.local/r1/character_pack/`.
-3. Record relative paths, SHA-256 hashes, manual `face_crop_transform`, `shoulder_anchors`,
-   `character_revision`, and `vetted_by_human: true` in `v3/character/manifest.json`.
+3. In `v3/character/manifest.json`, record paths, hashes, provenance, rights, review date,
+   status and a frozen character revision. Mark shoulder anchors and an unrotated 512 px
+   crop wholly inside the 720p frame. Measure `face_crop_transform.face_height_px` at 720p.
+   Set `character_pack.assets.roi_anchors_512` to an object mapping every field of
+   [ROIAnchors](contracts.py) to a measured `[x, y]` pair in the crop, with left and right
+   as seen on screen. The defaults belong to the drawing. Set `vetted_by_human` to true
+   only after the reviewer approves the still.
 4. Ensure the five pinned `KwaiVGI/LivePortrait` human checkpoints exist under
    `v3/.local/r1/weights/liveportrait/`.
 

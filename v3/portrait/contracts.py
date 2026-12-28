@@ -507,6 +507,51 @@ def kinematic_limits_from_manifest(manifest: Mapping[str, Any]) -> KinematicLimi
     )
 
 
+@dataclass(frozen=True)
+class ROIAnchors:
+    """Anatomical anchor points in 512x512 moving-region pixel coordinates."""
+
+    left_eye: tuple[float, float] = (196.0, 212.0)
+    right_eye: tuple[float, float] = (316.0, 212.0)
+    left_brow: tuple[float, float] = (196.0, 174.0)
+    right_brow: tuple[float, float] = (316.0, 174.0)
+    nose_tip: tuple[float, float] = (256.0, 272.0)
+    mouth_center: tuple[float, float] = (256.0, 342.0)
+    mouth_left: tuple[float, float] = (212.0, 342.0)
+    mouth_right: tuple[float, float] = (300.0, 342.0)
+    chin: tuple[float, float] = (256.0, 412.0)
+    left_cheek: tuple[float, float] = (176.0, 294.0)
+    right_cheek: tuple[float, float] = (336.0, 294.0)
+    hairline_top: tuple[float, float] = (256.0, 96.0)
+    left_ear: tuple[float, float] = (118.0, 248.0)
+    right_ear: tuple[float, float] = (394.0, 248.0)
+
+
+def _character_geometry_issues(assets: Mapping[str, Any]) -> list[str]:
+    issues = []
+    crop = assets.get("face_crop_transform", {})
+    try:
+        x, y = crop["center_xy_px"]
+        size = crop["crop_size_px"]
+        if not (size == MOVING_REGION_SIZE and crop.get("rotation_deg", 0) == 0
+                and size / 2 <= x <= OUTPUT_WIDTH - size / 2
+                and size / 2 <= y <= OUTPUT_HEIGHT - size / 2):
+            issues.append("Use an unrotated 512 px crop wholly inside the 720p frame.")
+        if not 320 <= crop.get("face_height_px") <= 400:
+            issues.append("Face height must be 320–400 pixels at 720p.")
+    except (KeyError, TypeError, ValueError):
+        issues.append("Supply a valid crop and measured face_height_px at 720p.")
+    marks = assets.get("roi_anchors_512")
+    if not isinstance(marks, dict) or set(marks) != set(ROIAnchors.__annotations__):
+        issues.append("Mark every ROIAnchors point in roi_anchors_512 for this portrait.")
+    else:
+        for name, point in marks.items():
+            if not (isinstance(point, list) and len(point) == 2 and
+                    all(type(n) in (int, float) and 0 <= n < MOVING_REGION_SIZE for n in point)):
+                issues.append(f"Invalid 512 px crop coordinates for {name}.")
+    return issues
+
+
 def run_preflight(
     manifest: Mapping[str, Any],
     repo_root: Path,
@@ -544,7 +589,10 @@ def run_preflight(
                 continue
         resolved_weights[key] = str(fpath)
 
-    if not manifest.get("vetted_by_human", False):
+    if not verify_weight_hashes:
+        weight_issues.append("Hash verification skipped.")
+        portrait_issues.append("Hash verification skipped.")
+    if manifest.get("vetted_by_human") is not True:
         portrait_issues.append(
             f"Manifest character_status={manifest.get('character_status')!r}, vetted_by_human=False."
         )
@@ -554,6 +602,13 @@ def run_preflight(
     if not croot.is_absolute():
         croot = repo_root / croot
     assets = cpack["assets"]
+    portrait_issues.extend(_character_geometry_issues(assets))
+    if manifest.get("vetted_by_human") is True:
+        if not manifest.get("character_revision") or manifest["character_revision"].startswith("unfrozen"):
+            portrait_issues.append("Assign a frozen character revision.")
+        for field in ("provenance", "license_or_rights"):
+            if not assets.get("source_portrait", {}).get(field):
+                portrait_issues.append(f"Missing source portrait {field}.")
     for req_key in ("source_portrait", "clean_backdrop", "subject_matte"):
         entry = assets.get(req_key, {})
         rel = entry.get("path")

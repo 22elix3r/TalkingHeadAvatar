@@ -38,8 +38,7 @@ MANIFEST_PATH = REPO_ROOT / "v3/character/manifest.json"
 def test_manifest_schema_and_preflight_blocks_unvetted_portrait(tmp_path: Path) -> None:
     manifest = load_manifest(MANIFEST_PATH)
     assert manifest["schema_version"] == 1
-    assert manifest["vetted_by_human"] is False
-    assert manifest["character_status"] == "missing_awaiting_vetted_portrait"
+    manifest["vetted_by_human"] = False
     assert manifest["shot_contract"]["output_width"] == 1280
     assert manifest["shot_contract"]["output_height"] == 720
     assert manifest["shot_contract"]["moving_region_width"] == 512
@@ -142,3 +141,32 @@ def test_revision_mismatch_and_wrong_latent_shape_are_fatal() -> None:
 
     with pytest.raises(RevisionMismatchError, match="delta_exp shape"):
         renderer.render_delta_exp(np.zeros((20, 3), dtype=np.float32))
+
+
+def test_portrait_loader_requires_source_specific_geometry(tmp_path: Path) -> None:
+    from dataclasses import asdict
+    import cv2
+    from v3.portrait.contracts import ROIAnchors, sha256_file
+    from v3.portrait.render import load_vetted_character_pack
+
+    manifest = load_manifest(MANIFEST_PATH)
+    manifest.update(vetted_by_human=True, character_revision="test-only", character_status="test")
+    manifest["character_pack"]["local_root"] = str(tmp_path)
+    assets = manifest["character_pack"]["assets"]
+    for name in ("source_portrait", "clean_backdrop", "subject_matte"):
+        path = tmp_path / f"{name}.png"
+        assert cv2.imwrite(str(path), np.zeros((720, 1280), dtype=np.uint8))
+        assets[name].update(path=path.name, sha256=sha256_file(path),
+                            provenance="unit test", license_or_rights="fixture")
+    assert not run_preflight(manifest, tmp_path).portrait_vetted
+    assets["face_crop_transform"]["face_height_px"] = 348
+    assets["roi_anchors_512"] = {k: list(v) for k, v in asdict(ROIAnchors()).items()}
+    assets["roi_anchors_512"]["mouth_center"] = [248, 326]
+    pack = load_vetted_character_pack(manifest, tmp_path)
+    assert pack.roi_anchors.mouth_center == (248, 326)
+    assert pack.face_height_px == 348
+    assets["face_crop_transform"]["rotation_deg"] = 5
+    assert not run_preflight(manifest, tmp_path).portrait_vetted
+    assets["face_crop_transform"]["rotation_deg"] = 0
+    manifest["vetted_by_human"] = "false"
+    assert not run_preflight(manifest, tmp_path).portrait_vetted

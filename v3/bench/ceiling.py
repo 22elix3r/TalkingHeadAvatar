@@ -721,6 +721,8 @@ def run_ceiling_experiment(
     """Execute the full V3 R1 visual ceiling experiment and emit traces, videos, and diagnostics."""
     manifest = load_manifest(manifest_path)
     pf = run_preflight(manifest, repo_root, verify_weight_hashes=True)
+    if analytic_only and not allow_synthetic_fixture:
+        raise RuntimeError("V3 R1 preflight failed: --analytic-only requires --allow-synthetic-fixture")
     if not pf.ok_for_qualifying_run and not allow_synthetic_fixture:
         raise RuntimeError(pf.format_failure())
 
@@ -856,14 +858,21 @@ def run_ceiling_experiment(
     audio_info = generate_synthetic_audio_cue_wav(timeline, wav_path)
 
     # Diagnostic raw frames to retain in memory for side-by-side raw vs H.264 comparison
-    candidate_keyframes = {
-        "listening_neutral": min(60, total_frames - 1),
-        "blink": min(73, total_frames - 1),
-        "seal_m": min(468, total_frames - 1),
-        "open_a_yaw": min(505, total_frames - 1),
-        "round_u": min(525, total_frames - 1),
-        "interrupt_cutoff": min(INTERRUPTION_FRAME_ID + 3, total_frames - 1),
-    }
+    # Only label frames that reached the requested control after rate limiting.
+    candidate_keyframes = {"listening_neutral": min(60, total_frames - 1)}
+    for label, control, start, end in (
+        ("blink", "blink_l", 2.2, 2.6),
+        ("seal_m", "seal", 16.32, 16.54),
+        ("open_a_yaw", "jaw", 15.22, 15.52),
+        ("round_u", "round", 17.04, 17.50),
+    ):
+        window = [st for st in timeline if start <= st.frame_id / VIDEO_FPS < end]
+        if window:
+            peak = max(window, key=lambda st: st.controls[control])
+            if peak.controls[control] > 0:
+                candidate_keyframes[label] = peak.frame_id
+    if total_frames > INTERRUPTION_FRAME_ID + 3:
+        candidate_keyframes["interrupt_cutoff"] = INTERRUPTION_FRAME_ID + 3
     raw_keyframes: dict[int, np.ndarray] = {}
     keyframe_by_idx: dict[int, str] = {}
     for kname, fidx in candidate_keyframes.items():

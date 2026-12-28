@@ -30,6 +30,7 @@ from .contracts import (
     PoseBounds,
     PreflightError,
     RevisionMismatchError,
+    ROIAnchors,
     enforce_control_priorities,
     load_manifest,
     pose_bounds_from_manifest,
@@ -55,26 +56,6 @@ class FaceCropTransform:
     def top_left(self) -> tuple[int, int]:
         half = self.crop_size_px * 0.5
         return int(round(self.center_x - half)), int(round(self.center_y - half))
-
-
-@dataclass(frozen=True)
-class ROIAnchors:
-    """Anatomical anchor points in 512x512 moving-region pixel coordinates."""
-
-    left_eye: tuple[float, float] = (196.0, 212.0)
-    right_eye: tuple[float, float] = (316.0, 212.0)
-    left_brow: tuple[float, float] = (196.0, 174.0)
-    right_brow: tuple[float, float] = (316.0, 174.0)
-    nose_tip: tuple[float, float] = (256.0, 272.0)
-    mouth_center: tuple[float, float] = (256.0, 342.0)
-    mouth_left: tuple[float, float] = (212.0, 342.0)
-    mouth_right: tuple[float, float] = (300.0, 342.0)
-    chin: tuple[float, float] = (256.0, 412.0)
-    left_cheek: tuple[float, float] = (176.0, 294.0)
-    right_cheek: tuple[float, float] = (336.0, 294.0)
-    hairline_top: tuple[float, float] = (256.0, 96.0)
-    left_ear: tuple[float, float] = (118.0, 248.0)
-    right_ear: tuple[float, float] = (394.0, 248.0)
 
 
 @dataclass
@@ -510,6 +491,10 @@ def load_vetted_character_pack(manifest: Mapping[str, Any], repo_root: Path) -> 
     if src_bgr is None or bg_bgr is None or matte_raw is None:
         raise PreflightError("Failed to decode one of source_portrait, clean_backdrop, or subject_matte.")
 
+    for image in (src_bgr, bg_bgr, matte_raw):
+        h, w = image.shape[:2]
+        if w < OUTPUT_WIDTH or h < OUTPUT_HEIGHT or w * OUTPUT_HEIGHT != h * OUTPUT_WIDTH:
+            raise PreflightError("Character images must be 16:9 at 1280x720 or higher.")
     src_rgb = cv2.cvtColor(cv2.resize(src_bgr, (OUTPUT_WIDTH, OUTPUT_HEIGHT)), cv2.COLOR_BGR2RGB)
     bg_rgb = cv2.cvtColor(cv2.resize(bg_bgr, (OUTPUT_WIDTH, OUTPUT_HEIGHT)), cv2.COLOR_BGR2RGB)
     if matte_raw.ndim == 3:
@@ -559,9 +544,9 @@ def load_vetted_character_pack(manifest: Mapping[str, Any], repo_root: Path) -> 
         hairline_alpha_512=hair_alpha,
         face_blend_mask_512=_build_default_face_blend_mask(MOVING_REGION_SIZE),
         crop_transform=crop_tx,
-        roi_anchors=ROIAnchors(),
+        roi_anchors=ROIAnchors(**{k: tuple(v) for k, v in assets["roi_anchors_512"].items()}),
         shoulder_anchors=shoulder_anchors,
-        face_height_px=float(manifest["shot_contract"]["target_face_height_px"]["nominal"]),
+        face_height_px=float(fc["face_height_px"]),
     )
 
 

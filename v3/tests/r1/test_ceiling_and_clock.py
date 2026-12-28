@@ -91,21 +91,26 @@ def test_48khz_half_open_intervals_and_45s_timeline_contract(tmp_path: Path) -> 
 
 
 def test_ceiling_runner_fails_without_vetted_portrait_and_runs_cleanly_in_fixture_mode(tmp_path: Path) -> None:
-    # 1. Without --allow-synthetic-fixture, qualifying run MUST fail preflight cleanly!
+    # Force a missing pack even if the developer has installed a vetted one.
+    manifest = json.loads(MANIFEST_PATH.read_text())
+    manifest["vetted_by_human"] = False
+    manifest["portrait_model"]["weights_source"]["local_root"] = str(tmp_path / "no_weights")
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest))
     with pytest.raises(RuntimeError, match="V3 R1 preflight failed"):
         run_ceiling_experiment(
-            manifest_path=MANIFEST_PATH,
+            manifest_path=manifest_path,
             repo_root=REPO_ROOT,
             out_dir=tmp_path / "should_fail",
             allow_synthetic_fixture=False,
-            analytic_only=True,
+            analytic_only=False,
             total_frames=30,
         )
 
     # 2. Offline analytic fixture run produces 5x5 grid, H.264 silent+voiced, raw vs H.264 panels, JSONL trace & report
     out_dir = tmp_path / "ceiling_offline"
     report = run_ceiling_experiment(
-        manifest_path=MANIFEST_PATH,
+        manifest_path=manifest_path,
         repo_root=REPO_ROOT,
         out_dir=out_dir,
         allow_synthetic_fixture=True,

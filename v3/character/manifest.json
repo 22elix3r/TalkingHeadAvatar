@@ -173,10 +173,12 @@
         "sha256": null,
         "requirements": "1280x720 8-bit or 16-bit alpha matte separating hair, head, neck, collar, and shoulders from the backdrop with preserved opaque hairline details."
       },
+      "roi_anchors_512": null,
       "face_crop_transform": {
         "status": "missing_awaiting_vetted_portrait",
         "center_xy_px": [640.0, 290.0],
         "crop_size_px": 512.0,
+        "face_height_px": null,
         "rotation_deg": 0.0,
         "requirements": "Manually verified similarity transform mapping the 512x512 LivePortrait moving region into the 1280x720 frame without InsightFace dependency."
       },
