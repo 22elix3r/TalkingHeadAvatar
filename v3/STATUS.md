@@ -2,15 +2,27 @@
 
 **Next milestone — prove the shot with one approved fictional adult.** The current checkout has three standalone experiments. It has no live audio-to-face driver, microphone conversation, streaming browser delivery or verified interruption at the speakers. The [V3 plan](../V3_ONE_AVATAR_PLAN.md) and [trial protocol](../docs/v3/TRIALS.md) define the exit criteria.
 
-## Current R1 candidate
+## R1 rotation repair
+
+The user liked the character and reported unnatural motion and lip drift. The [manifest](character/manifest.json) records approval of the **still only**. Motion review remains open. The shot uses the same source, model and expression directions.
+
+The old blend cut across moving cheeks, eyes and lips and revealed a second copy of the face. The real portrait now uses the entire decoded head on CPU and CUDA. Its transition falls outside the original silhouette and into the collar. Positive yaw now faces camera-right in both the head and torso. The pose limiter reserves stopping distance. The directed track reaches −8° at 15 s without the previous overshoot to −9.39° or the subsequent rebound. The ±12° stress grid and oral beat times are preserved.
+
+Review `v3/artifacts/r1/rotation_final/same_pose_comparison.mp4` first, then `ceiling_45s_silent.mp4` in that directory. The 14 s comparison replays frames 390–809 on the new timeline. Each frame feeds the same decoded GPU face to both compositors with the old yaw sign restored for the torso on the left (5786549). The comparison isolates compositing. It does not compare the two timelines.
+
+For an independent landmark check, MediaPipe Face Landmarker 0.10.33 in image mode measured both unencoded 512 px crops and the raw decoder every fifth frame (84 samples). For each corner (61 and 291), subtract the anchor, then measure Euclidean distance to the corresponding raw vector and average both corners. Mean error relative to eye midpoint (33, 263) fell from 3.60 to 0.15 px, nose tip (1) from 6.44 to 0.24 px and chin (152) from 6.75 to 0.23 px. Nose-relative p95 fell from 12.34 to 0.48 px. See `same_pose_measurements.json` locally. This measures compositing distortion only. It cannot establish human motion realism or speech sync.
+
+The final 720p30 render decoded 1,350 frames over 45 s. Replay validated 1,351 events. Local offline throughput was 31.99 fps with 29.42 ms p95 through pipe write. Eight producer gaps exceeded one period. The outer blend now samples some background from the decoder, so the old matte-based background diagnostic also counts the moving silhouette (maximum frame mean 1.07 levels out of 255). Inspect hair, collar, gaze and oral contacts at call speed. No human voice or browser was involved. Offline tests passed (124) and Ruff passed.
+
+## Earlier R1 candidate comparison
 
 The user authorized hosted still generation for this step. The two source images were created with GPT Image and Gemini's built-in Nano Banana respectively. This relaxes the original local preparation target. Both room plates used GPT Image. The exact generator versions were unavailable. Subject masks, calibration, rendering and encoding ran locally. No generated assets or voice references enter Git.
 
-I selected the Gemini still for further work based on its directional daylight, clear eye edges and restrained expression. This was a visual choice between two samples. The default [manifest](character/manifest.json) points to its unapproved local pack. Review the still and silent clip with the user before changing the approval flag. Standard qualifying preflight must continue to fail until then.
+I selected the Gemini still for further work based on its directional daylight, clear eye edges and restrained expression. This was a visual choice between two samples. Both were unapproved previews at the time of the comparison.
 
 Both candidates ran through a five-yaw expression grid and 45 seconds of directed motion. The first automatic fit overcompressed the lips, squinted on blinks and failed rounding. A local sweep of LivePortrait latent directions informed by the [AdvancedLivePortrait expression editor](https://github.com/PowerHouseMan/ComfyUI-AdvancedLivePortrait/blob/main/nodes.py) yielded the shared sparse controls in the manifest. Judge the actual mouth shape even when optical flow reports distinct classes. The matched runs averaged 32.01 fps (GPT Image) and 31.60 fps (Gemini) offline, with 3 and 69 producer intervals over 33.33 ms respectively. These single runs cannot rank model speed or prove live playback.
 
-The side-by-side file at `v3/artifacts/r1/compare-ai.mp4` has GPT Image on the left and Gemini on the right. It predates the silhouette feathering change for the cheek seam. Use `v3/artifacts/r1/selected/ceiling_45s_silent.mp4` for the revised candidate. At frame 459 the pale wedge beside the cheek was reduced, but a faint doubled crease remains near the mouth. Check the cheek, ear, chin, eyes and mouth through turns. 122 tests passed with offline mode and plugin autoload disabled. No generated speech drives these clips.
+The side-by-side file at `v3/artifacts/r1/compare-ai.mp4` has GPT Image on the left and Gemini on the right. It predates the silhouette feathering change for the cheek seam. The earlier feathered version is preserved at `v3/artifacts/r1/selected/ceiling_45s_silent.mp4`. At frame 459 the pale wedge beside the cheek was reduced, but a faint doubled crease remains near the mouth. Check the cheek, ear, chin, eyes and mouth through turns. 122 tests passed with offline mode and plugin autoload disabled. No generated speech drives these clips.
 
 ## Initial review before the character comparison
 
@@ -36,8 +48,8 @@ Local artifacts under `v3/artifacts/` stay outside Git. The review artifacts are
 ```sh
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python3 -m pytest v3/tests -ra
 ruff check v3 --exclude .local
-python3 -m v3.portrait.render --preflight-only  # exits 2 while the character is missing
-flock v3/.gpu.lock python3 -m v3.bench.ceiling --allow-synthetic-fixture --out-dir v3/artifacts/r1/repeat
+python3 -m v3.portrait.render --preflight-only
+flock v3/.gpu.lock python3 -m v3.bench.ceiling --out-dir v3/artifacts/r1/repeat
 python3 -m v3.eval.replay validate v3/artifacts/r1/repeat/events.jsonl
 ```
 
@@ -45,7 +57,7 @@ See [portrait instructions](portrait/README.md) and [speech instructions](speech
 
 ## Next work in order
 
-1. **Review the selected face.** Follow the [character preparation guide](../docs/v3/CHARACTER.md). Review one original fictional adult at call size and full size. Require relaxed closed lips, clear eyes, soft lighting and visible shoulders. Prepare the clean background, subject matte, crop, landmarks and provenance described in the [manifest](character/manifest.json). Keep human approval explicit.
-2. **Decide whether the face can carry a call.** Run preflight, calibration, the 25-cell grid and the silent 45 s clip. Inspect the encoded result at normal speed first. Check eyelids, gaze, teeth, lip closure, hairline, jaw and collar across yaw. Record defects by timestamp. After two failed source/control revisions, test the alternate representation in the plan.
+1. **Review the revised motion.** Use the matched comparison and full clip above. Record remaining defects by timestamp. The silent test remains open until human review.
+2. **Audition a voice.** Use one synthetic adult voice direction and identical held-out text across streaming and full-text conditions. Keep the technical synthetic prompt separate from selection.
 3. **Test the shared GPU budget early.** Run a single controlled benchmark with the fixed portrait and streaming speech simultaneously. Time completed encoded frames, GPU contention, memory, underruns and onset. Compare against isolated runs. Profile the renderer and cache fixed voice conditioning before reducing visual quality. Audition anonymized paired voice samples, including corrections, numbers and sustained speech, against matched controls.
 4. **Proceed to R3 after the shot works.** Drive that same character from actual PCM on held-out lines. Compare manually timed motion, teacher and low-lookahead retrieval. Require closure F1 ≥0.90 with the trial protocol and visual review. Next comes R4 browser playback and hard interruption, then R5 dialogue and R6 demo acceptance.
