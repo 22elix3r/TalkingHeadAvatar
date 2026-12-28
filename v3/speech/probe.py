@@ -48,15 +48,11 @@ from v3.speech.dots import (
     DOTS_DEFAULT_LOCAL_MODEL,
     DOTS_DEFAULT_LOCAL_SOURCE,
     DOTS_LICENSE,
-    DOTS_MODEL_REPO,
-    DOTS_MODEL_REVISION,
-    DOTS_SOURCE_COMMIT,
     DotsBackendProtocol,
     DotsFixtureBackend,
     DotsIncrementalUtterance,
     DotsNativeBackend,
     expected_decoded_patches_for_tokens,
-    sample_system_resources,
 )
 
 # ---------------------------------------------------------------------------

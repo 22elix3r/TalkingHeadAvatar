@@ -4,3 +4,8 @@
 artifacts/
 __pycache__/
 .pytest_cache/
+
+build/
+dist/
+*.egg-info/
+.ruff_cache/

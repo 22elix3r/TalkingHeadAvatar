@@ -18,7 +18,7 @@ Implements V3_ONE_AVATAR_PLAN.md §3.1–3.3 and docs/v3/TRIALS.md invariants:
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from fractions import Fraction
 import json
 from pathlib import Path

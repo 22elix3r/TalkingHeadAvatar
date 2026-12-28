@@ -14,7 +14,6 @@ Safety:
 
 from __future__ import annotations
 
-import collections
 import math
 import pickletools
 import zipfile

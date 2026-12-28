@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import os
@@ -11,7 +10,7 @@ import shutil
 import subprocess
 import time
 import wave
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -29,9 +28,7 @@ from v3.portrait.compose import (
     OralInteriorAtlas,
     WholeShotCompositor,
     build_raw_vs_compressed_panel,
-    compute_psnr_ssim,
     extract_diagnostic_crops,
-    stamp_disclosure_and_evidence,
 )
 from v3.portrait.contracts import (
     ALL_CONTROL_NAMES,
@@ -59,7 +56,6 @@ from v3.portrait.contracts import (
 from v3.portrait.liveportrait_model import load_liveportrait_human_bundle
 from v3.portrait.render import (
     AnalyticFixtureRenderer,
-    CharacterSourcePack,
     LivePortraitRenderer,
     build_synthetic_fixture_pack,
     load_vetted_character_pack,

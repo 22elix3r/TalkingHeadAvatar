@@ -7,7 +7,7 @@ import contextlib
 import json
 import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -17,7 +17,6 @@ import torch
 import torch.nn.utils as nn_utils
 
 from .contracts import (
-    ALL_CONTROL_NAMES,
     CalibrationPack,
     ControlState,
     EVIDENCE_FIXTURE_ANALYTIC,
@@ -31,7 +30,6 @@ from .contracts import (
     PreflightError,
     RevisionMismatchError,
     ROIAnchors,
-    enforce_control_priorities,
     load_manifest,
     pose_bounds_from_manifest,
     run_preflight,

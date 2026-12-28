@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping, Protocol, Sequence
+from typing import Any, Protocol, Sequence
 
 import cv2
 import numpy as np
@@ -21,10 +20,8 @@ from .contracts import (
     EVIDENCE_FIXTURE_ANALYTIC,
     EVIDENCE_FIXTURE_REAL_WEIGHTS,
     OBSERVATION_CHANNELS,
-    ORAL_CONTROL_NAMES,
     ORAL_OBS_INDICES,
     PoseBounds,
-    UPPER_FACE_CONTROL_NAMES,
     UPPER_OBS_INDICES,
     compute_basis_revision,
     load_manifest,
@@ -38,7 +35,6 @@ from .render import (
     LivePortraitRenderer,
     ROIAnchors,
     build_synthetic_fixture_pack,
-    load_vetted_character_pack,
 )
 
 

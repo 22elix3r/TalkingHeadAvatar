@@ -101,4 +101,5 @@ __all__ = [
     "validate_run_manifest",
     "validate_trace_events",
     "write_jsonl",
+    "write_manifest",
 ]

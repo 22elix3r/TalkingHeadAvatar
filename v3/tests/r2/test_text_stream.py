@@ -59,7 +59,7 @@ def test_revisable_suffix_holds_incomplete_prices_times_and_abbreviations() -> N
     r4 = feeder.push_text(" for Dr.")
     assert "Dr." in r4.pending_suffix
 
-    r5 = feeder.push_text(" Reed tonight.")
+    feeder.push_text(" Reed tonight.")
     final = feeder.finish()
     full = "The price is $12.50 at 3:15 p.m. for Dr. Reed tonight."
     assert feeder.committed_text == full

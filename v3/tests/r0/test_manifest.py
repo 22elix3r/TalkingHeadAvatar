@@ -12,7 +12,6 @@ from v3.eval.manifest import (
     validate_run_manifest,
     write_manifest,
 )
-from v3.eval.profile import DEFAULT_PROFILE_PATH, load_profile
 from v3.eval.schema import ClockMapping
 
 
