@@ -103,3 +103,15 @@ def test_raw_vs_compressed_panel_metrics_and_fixture_banner() -> None:
     st_fix = stamp_disclosure_and_evidence(raw, "AI Character", EVIDENCE_FIXTURE_ANALYTIC)
     st_vet = stamp_disclosure_and_evidence(raw, "AI Character", EVIDENCE_VETTED_REAL)
     assert not np.array_equal(st_fix[:60, :, :], st_vet[:60, :, :])
+
+
+def test_candidate_blend_keeps_decoder_inside_subject() -> None:
+    from v3.portrait.contracts import EVIDENCE_CANDIDATE
+
+    pack = build_synthetic_fixture_pack(evidence_class=EVIDENCE_CANDIDATE)
+    x0, _ = pack.crop_transform.top_left()
+    pack.subject_matte_720p[:] = 0
+    pack.subject_matte_720p[:, x0 + 160:] = 1
+    comp = WholeShotCompositor(pack)
+    row = comp._static_face_weight[256]
+    assert row[170] == 0 and 0 < row[200] < 1 and row[256] == 1

@@ -21,6 +21,7 @@ from .contracts import (
     ControlState,
     EVIDENCE_FIXTURE_ANALYTIC,
     EVIDENCE_FIXTURE_REAL_WEIGHTS,
+    EVIDENCE_CANDIDATE,
     EVIDENCE_VETTED_REAL,
     MOVING_REGION_SIZE,
     OBSERVATION_CHANNELS,
@@ -477,9 +478,12 @@ def build_synthetic_fixture_pack(
 
 
 def load_vetted_character_pack(manifest: Mapping[str, Any], repo_root: Path) -> CharacterSourcePack:
-    """Load a verified, human-vetted character pack from manifest (fails if missing/unvetted)."""
+    return load_character_pack(manifest, repo_root, preview=False)
+
+
+def load_character_pack(manifest: Mapping[str, Any], repo_root: Path, *, preview: bool) -> CharacterSourcePack:
     pf = run_preflight(manifest, repo_root, verify_weight_hashes=True)
-    if not pf.portrait_vetted:
+    if not (pf.candidate_ready if preview else pf.portrait_vetted):
         raise PreflightError(pf.format_failure())
 
     assets = manifest["character_pack"]["assets"]
@@ -534,7 +538,7 @@ def load_vetted_character_pack(manifest: Mapping[str, Any], repo_root: Path) -> 
     return CharacterSourcePack(
         character_id=str(manifest["character_id"]),
         character_revision=str(manifest["character_revision"]),
-        evidence_class=EVIDENCE_VETTED_REAL,
+        evidence_class=EVIDENCE_CANDIDATE if preview else EVIDENCE_VETTED_REAL,
         source_portrait_720p=src_rgb,
         clean_backdrop_720p=bg_rgb,
         subject_matte_720p=np.clip(matte, 0.0, 1.0).astype(np.float32),
@@ -1036,7 +1040,8 @@ def _main(argv: list[str] | None = None) -> int:
                 "ok_for_qualifying_run": pf.ok_for_qualifying_run,
                 "weights_verified": pf.weights_verified,
                 "portrait_vetted": pf.portrait_vetted,
-                "evidence_class": pf.evidence_class_if_run,
+                "candidate_ready": pf.candidate_ready,
+                "evidence_class": EVIDENCE_CANDIDATE if pf.candidate_ready else pf.evidence_class_if_run,
                 "weight_issues": pf.weight_issues,
                 "portrait_issues": pf.portrait_issues,
             },

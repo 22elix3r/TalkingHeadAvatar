@@ -17,6 +17,7 @@ import torch.nn.functional as F
 
 from .contracts import (
     ControlState,
+    EVIDENCE_CANDIDATE,
     EVIDENCE_VETTED_REAL,
     MOVING_REGION_SIZE,
     OUTPUT_HEIGHT,
@@ -288,6 +289,14 @@ class WholeShotCompositor:
         bm = self._base_mask_placed[self._sy0 : self._sy0 + self._ch, self._sx0 : self._sx0 + self._cw]
         hk = self._hair_keep_placed[self._sy0 : self._sy0 + self._ch, self._sx0 : self._sx0 + self._cw]
         self._static_face_weight = np.clip(bm * (1.0 - 0.55 * (1.0 - bm) * hk), 0.0, 1.0).astype(np.float32)
+        # The decoder can move the far cheek inside the still's silhouette on turns.
+        # Keep its background pixels out of the face by feathering inside the subject.
+        if self.pack.evidence_class in (EVIDENCE_CANDIDATE, EVIDENCE_VETTED_REAL):
+            distance = cv2.distanceTransform((self._src_matte > 0.85).astype(np.uint8), cv2.DIST_L2, 5)
+            inside = distance[self._dy0:self._dy0 + self._ch, self._dx0:self._dx0 + self._cw]
+            t = np.clip((inside - 20.0) / 40.0, 0.0, 1.0)
+            self._static_face_weight *= t * t * (3.0 - 2.0 * t)
+            bm = self._static_face_weight
         self._seam_ring = ((bm > 0.15) & (bm < 0.85)).astype(bool)
 
         if self.use_cuda:
@@ -574,7 +583,7 @@ def stamp_disclosure_and_evidence(
     cv2.putText(out, disclosure_label, (x0 + pad_x, y1 - pad_y), font, scale, (238, 240, 244), thick, cv2.LINE_AA)
 
     if evidence_class != EVIDENCE_VETTED_REAL:
-        banner = f"DIAGNOSTIC FIXTURE ({evidence_class}) - NOT A VETTED HUMAN VISUAL PASS"
+        banner = "AI PORTRAIT PREVIEW" if evidence_class == EVIDENCE_CANDIDATE else f"DIAGNOSTIC FIXTURE ({evidence_class}) - NOT A VETTED HUMAN VISUAL PASS"
         (bw, bh), _ = cv2.getTextSize(banner, font, 0.54, 1)
         bx0, by0 = 18, 16
         bx1, by1 = min(OUTPUT_WIDTH - 18, bx0 + bw + 24), by0 + bh + 18

@@ -59,6 +59,7 @@ from v3.portrait.render import (
     LivePortraitRenderer,
     build_synthetic_fixture_pack,
     load_vetted_character_pack,
+    load_character_pack,
 )
 
 GRID_YAWS_DEG: tuple[float, ...] = (-12.0, -6.0, 0.0, 6.0, 12.0)
@@ -706,6 +707,7 @@ def run_ceiling_experiment(
     repo_root: Path,
     out_dir: Path,
     allow_synthetic_fixture: bool = False,
+    preview_candidate: bool = False,
     analytic_only: bool = False,
     device: str = "cuda",
     total_frames: int = CEILING_TOTAL_FRAMES,
@@ -719,7 +721,9 @@ def run_ceiling_experiment(
     pf = run_preflight(manifest, repo_root, verify_weight_hashes=True)
     if analytic_only and not allow_synthetic_fixture:
         raise RuntimeError("V3 R1 preflight failed: --analytic-only requires --allow-synthetic-fixture")
-    if not pf.ok_for_qualifying_run and not allow_synthetic_fixture:
+    if preview_candidate and (allow_synthetic_fixture or analytic_only or not pf.candidate_ready):
+        raise RuntimeError("Expected a complete fictional candidate with verified weights. " + pf.format_failure())
+    if not pf.ok_for_qualifying_run and not allow_synthetic_fixture and not preview_candidate:
         raise RuntimeError(pf.format_failure())
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -727,7 +731,10 @@ def run_ceiling_experiment(
     kin_limits = kinematic_limits_from_manifest(manifest)
 
     use_real_weights = bool(pf.weights_verified and not analytic_only)
-    if pf.portrait_vetted and not analytic_only:
+    if preview_candidate:
+        src_pack = load_character_pack(manifest, repo_root, preview=True)
+        run_oral_ablation = False
+    elif pf.portrait_vetted and not analytic_only:
         src_pack = load_vetted_character_pack(manifest, repo_root)
     else:
         ev = EVIDENCE_FIXTURE_REAL_WEIGHTS if use_real_weights else EVIDENCE_FIXTURE_ANALYTIC
@@ -769,6 +776,7 @@ def run_ceiling_experiment(
         lambda_leak=8.0,
         lambda_reg=1e-2,
         max_latent_norm=max_latent_norm,
+        directed_basis=manifest.get("directed_basis") if use_real_weights and (preview_candidate or pf.portrait_vetted) else None,
     )
     cal_elapsed_s = time.perf_counter() - t_cal0
     cal_path = out_dir / "calibration.json"
@@ -1125,7 +1133,7 @@ def run_ceiling_experiment(
         "role": "r1",
         "run_id": run_id,
         "evidence_class": renderer.evidence_class,
-        "synthetic_or_measured": "measured_gpu_pipeline_on_synthetic_fixture"
+        "synthetic_or_measured": "measured_unapproved_candidate" if preview_candidate else "measured_gpu_pipeline_on_synthetic_fixture"
         if renderer.evidence_class == EVIDENCE_FIXTURE_REAL_WEIGHTS
         else ("measured_vetted_character" if renderer.evidence_class == EVIDENCE_VETTED_REAL else "synthetic_fixture_cpu"),
         "qualifying_visual_pass": False,  # Always requires human visual inspection + vetted portrait!
@@ -1220,6 +1228,7 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument("--manifest", type=Path, default=Path("v3/character/manifest.json"))
     parser.add_argument("--repo-root", type=Path, default=Path("."))
     parser.add_argument("--out-dir", type=Path, default=Path("v3/artifacts/r1/ceiling"))
+    parser.add_argument("--preview-candidate", action="store_true")
     parser.add_argument("--allow-synthetic-fixture", action="store_true")
     parser.add_argument("--analytic-only", action="store_true", help="Force offline CPU AnalyticFixtureRenderer.")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -1238,6 +1247,7 @@ def _main(argv: list[str] | None = None) -> int:
             manifest_path=manifest_path,
             repo_root=repo_root,
             out_dir=out_dir,
+            preview_candidate=args.preview_candidate,
             allow_synthetic_fixture=args.allow_synthetic_fixture,
             analytic_only=args.analytic_only,
             device=args.device,

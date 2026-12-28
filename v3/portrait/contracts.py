@@ -62,6 +62,7 @@ OBSERVATION_CHANNELS: tuple[str, ...] = (
 ORAL_OBS_INDICES: tuple[int, ...] = (9, 10, 11, 12, 13, 14, 15)
 UPPER_OBS_INDICES: tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6, 7, 8)
 
+EVIDENCE_CANDIDATE = "unapproved_fictional_candidate"
 EVIDENCE_VETTED_REAL = "vetted_character_real_model"
 EVIDENCE_FIXTURE_REAL_WEIGHTS = "synthetic_fixture_with_real_weights"
 EVIDENCE_FIXTURE_ANALYTIC = "synthetic_fixture_analytic"
@@ -448,6 +449,7 @@ class PreflightResult:
     ok_for_qualifying_run: bool
     weights_verified: bool
     portrait_vetted: bool
+    candidate_ready: bool
     weight_issues: list[str]
     portrait_issues: list[str]
     resolved_weight_paths: dict[str, str]
@@ -592,18 +594,15 @@ def run_preflight(
     if not verify_weight_hashes:
         weight_issues.append("Hash verification skipped.")
         portrait_issues.append("Hash verification skipped.")
-    if manifest.get("vetted_by_human") is not True:
-        portrait_issues.append(
-            f"Manifest character_status={manifest.get('character_status')!r}, vetted_by_human=False."
-        )
-
     cpack = manifest["character_pack"]
     croot = Path(cpack["local_root"])
     if not croot.is_absolute():
         croot = repo_root / croot
     assets = cpack["assets"]
     portrait_issues.extend(_character_geometry_issues(assets))
-    if manifest.get("vetted_by_human") is True:
+    candidate = (manifest.get("character_status") == "fictional_candidate"
+                 and manifest.get("vetted_by_human") is False)
+    if candidate or manifest.get("vetted_by_human") is True:
         if not manifest.get("character_revision") or manifest["character_revision"].startswith("unfrozen"):
             portrait_issues.append("Assign a frozen character revision.")
         for field in ("provenance", "license_or_rights"):
@@ -634,6 +633,9 @@ def run_preflight(
         resolved_portraits[req_key] = str(apath)
 
     weights_ok = len(weight_issues) == 0
+    candidate_ready = candidate and weights_ok and not portrait_issues
+    if manifest.get("vetted_by_human") is not True:
+        portrait_issues.append("Missing human review of the fictional portrait.")
     portrait_ok = len(portrait_issues) == 0
     ok_qualifying = weights_ok and portrait_ok
     if ok_qualifying:
@@ -647,6 +649,7 @@ def run_preflight(
         ok_for_qualifying_run=ok_qualifying,
         weights_verified=weights_ok,
         portrait_vetted=portrait_ok,
+        candidate_ready=candidate_ready,
         weight_issues=weight_issues,
         portrait_issues=portrait_issues,
         resolved_weight_paths=resolved_weights,

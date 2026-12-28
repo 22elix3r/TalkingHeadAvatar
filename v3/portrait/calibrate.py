@@ -507,6 +507,7 @@ def calibrate_portrait(
     lambda_reg: float = 1e-2,
     max_latent_norm: float = 0.085,
     probe_indices: Sequence[int] | None = None,
+    directed_basis: dict[str, list[float]] | None = None,
 ) -> CalibrationPack:
     """Run full finite-difference pose bench + regularized control calibration for one portrait."""
     if renderer.cache is None or renderer.cache.character_revision != source_pack.character_revision:
@@ -535,6 +536,17 @@ def calibrate_portrait(
         lambda_reg=lambda_reg,
         max_latent_norm=max_latent_norm,
     )
+
+    if directed_basis:
+        if not isinstance(renderer, LivePortraitRenderer):
+            raise ValueError("Directed controls require a real LivePortrait renderer")
+        for name, values in directed_basis.items():
+            vector = np.asarray(values, dtype=np.float32)
+            if vector.shape != (63,) or not np.isfinite(vector).all() or not 0 < np.linalg.norm(vector) <= max_latent_norm:
+                raise ValueError(f"Invalid directed control: {name}")
+            basis[list(ALL_CONTROL_NAMES).index(name)] = vector
+            # The old fitted direction's predicted leakage no longer applies.
+            pred_leakage.pop(name, None)
 
     # Measure ACTUAL rendered nonlinear cross-region leakage for each fitted unit control!
     measured_leakage: dict[str, float] = {}
@@ -661,6 +673,7 @@ def _main(argv: list[str] | None = None) -> int:
         probe_eps=args.probe_eps,
         lambda_leak=args.lambda_leak,
         max_latent_norm=max_norm,
+        directed_basis=manifest.get("directed_basis") if pf.ok_for_qualifying_run and not args.analytic_only else None,
     )
     out_path = args.out if args.out.is_absolute() else repo_root / args.out
     cal.save(out_path)

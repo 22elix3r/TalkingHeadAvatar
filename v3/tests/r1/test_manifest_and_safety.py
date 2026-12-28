@@ -158,6 +158,7 @@ def test_portrait_loader_requires_source_specific_geometry(tmp_path: Path) -> No
         assert cv2.imwrite(str(path), np.zeros((720, 1280), dtype=np.uint8))
         assets[name].update(path=path.name, sha256=sha256_file(path),
                             provenance="unit test", license_or_rights="fixture")
+    assets["roi_anchors_512"] = None
     assert not run_preflight(manifest, tmp_path).portrait_vetted
     assets["face_crop_transform"]["face_height_px"] = 348
     assets["roi_anchors_512"] = {k: list(v) for k, v in asdict(ROIAnchors()).items()}
@@ -170,3 +171,34 @@ def test_portrait_loader_requires_source_specific_geometry(tmp_path: Path) -> No
     assets["face_crop_transform"]["rotation_deg"] = 0
     manifest["vetted_by_human"] = "false"
     assert not run_preflight(manifest, tmp_path).portrait_vetted
+
+
+def test_candidate_preview_preserves_human_gate_and_requires_hashes(tmp_path: Path) -> None:
+    import cv2
+    from dataclasses import asdict
+    from v3.portrait.contracts import EVIDENCE_CANDIDATE, PreflightError, ROIAnchors, sha256_file
+    from v3.portrait.render import load_character_pack, load_vetted_character_pack
+
+    manifest = load_manifest(MANIFEST_PATH)
+    manifest.update(character_status="fictional_candidate", character_revision="test-01", vetted_by_human=False)
+    manifest["character_pack"]["local_root"] = str(tmp_path)
+    assets = manifest["character_pack"]["assets"]
+    assets["face_crop_transform"]["face_height_px"] = 380
+    assets["roi_anchors_512"] = {k: list(v) for k, v in asdict(ROIAnchors()).items()}
+    path = tmp_path / "test.png"
+    assert cv2.imwrite(str(path), np.zeros((720, 1280), dtype=np.uint8))
+    for name in ("source_portrait", "clean_backdrop", "subject_matte"):
+        assets[name].update(path=path.name, sha256=sha256_file(path),
+                            provenance="unit test", license_or_rights="fixture")
+    weights = manifest["portrait_model"]["weights_source"]
+    weights["local_root"] = str(tmp_path)
+    for spec in weights["files"].values():
+        spec.update(relative_path=path.name, size_bytes=path.stat().st_size, sha256=sha256_file(path))
+    result = run_preflight(manifest, tmp_path)
+    assert result.candidate_ready and not result.portrait_vetted and not result.ok_for_qualifying_run
+    with pytest.raises(PreflightError):
+        load_vetted_character_pack(manifest, tmp_path)
+    assert load_character_pack(manifest, tmp_path, preview=True).evidence_class == EVIDENCE_CANDIDATE
+    assets["subject_matte"]["sha256"] = "0" * 64
+    with pytest.raises(PreflightError):
+        load_character_pack(manifest, tmp_path, preview=True)
