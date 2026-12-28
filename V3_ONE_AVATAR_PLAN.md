@@ -1,6 +1,6 @@
 # One face, one voice, one 16 GB GPU
 
-**Research plan • 28 December 2026 • Proposed clean rebuild • No V3 performance or visual result yet**
+**Research plan • 29 December 2026 • [Measured V3 status](v3/STATUS.md) • Motion and live playback remain open**
 
 [Why V2 feels wrong](docs/v3/AUDIT.md) · [Research and source inspection](docs/v3/RESEARCH.md) · [Trial protocol](docs/v3/TRIALS.md) · [First test scenes](docs/v3/scenes.json)
 
@@ -14,7 +14,19 @@ Build **one original, fixed, adult character** with a single directed voice, spe
 - **Shot contract:** 1280×720 at 30 distinct frames/s, approximately 320–400 px face height, restrained camera-facing conversation, plausible small turns, fixed camera and lighting. Start with ±12° yaw, ±7° pitch, ±5° roll. Prove those bounds. The 512² moving region lives inside a composed 720p shot. Report both resolutions. Extreme poses and hands crossing the face are outside this framing.
 - **Interaction contract:** continuously process both sides while talking, including overlap, feedback, self-repair and voluntary silence. Give the caller optional self-view and camera-based attention cues with explicit permission. The avatar must still listen well with the camera off. Object recognition or open-ended visual reasoning would require a separately measured vision model. Never claim to see something the system has no evidence for.
 - **Product boundary:** one polished local research demo. No external accounts, user capture or training pipeline, character library, multi-tenant service, admission sweep or virtual camera work on this path. No data from older caches is an implicit character choice. Qwen3-TTS is a control. Voice selection is open.
-- **Execution boundary:** new code under a future `v3/` with its own dependency locks and artifact store. V1 and V2 stay reproducible references. No V2 runtime imports or schema migrations. Keep the useful tests as behavioral requirements. The previous P02–P09 sequence applies only to V2.
+- **Execution boundary:** new code under `v3/` with its own dependency locks and artifact store. V1 and V2 stay reproducible references. No V2 runtime imports or schema migrations. Keep the useful tests as behavioral requirements. The previous P02–P09 sequence applies only to V2.
+
+## Revision after the Nora comparison
+
+The user selected the supplied Nuance Labs Nora video as the quality reference. It shows a scripted performance with visible movement through pauses. The clip alone cannot verify its runtime architecture, response latency or hardware. Our qualifying shot must hold up with fresh dialogue. Keep the still and B's exact PCM fixed during visual comparisons.
+
+**Decision.** Retire tuning individual pulses as the main approach. A closed lip can be timed correctly while the face looks disengaged. Use the [two reference diagnostics](docs/v3/PERFORMANCE.md) to distinguish two problems.
+
+1. **Can the renderer show the performance?** Inspect the original timing transfer at 4.4, 8.6, 18.1 and 21.5 s. Look for unnatural teeth, jaw slip, background pumping, eye asymmetry and separation at the collar. The ±12° yaw limit visibly reduces the side glance. If the full transfer fails at call size, run the bounded LAM comparison in §1.2. No further rounds of isolated hand tuning. Matching landmark ranges alone cannot approve a face.
+2. **Can different words keep the acting?** Compare the two B takes at the same sample indices. Score articulation separately from gaze, expression and posture. Remove the reference dependency next. This step uses a clip to diagnose expressive capacity, never to qualify live playback. Do not package the clip, its extracted motion, the reference audio or time-indexed gestures with the runtime.
+3. **Generate a new performance from the conversation.** First run three short unseen B lines covering correction, emphasis and a soft reply. Hold directions fixed while varying the words, then repeat the same audio with two intents. Use one continuous posture state with lateral weight shift, depth, shoulder lag and breathing. The director proposes gaze targets and phrase accents with a hold and release. Eye closure, brow motion, cheek lift and mouth-corner tension share the same gesture envelope. Drive speech-specific jaw, lip and tooth visibility from §1.4 with separate closure constraints. The director may anticipate committed intent. Acoustic motion must stay within the measured 80 ms future PCM budget. No reference-frame lookup, hand-timed words or future text on the live branch.
+4. **Test removal of each source of information.** Compare the privileged transfer, B with reference gestures, then the independent driver. Run the independent driver with and without body placement, coupled upper-face motion and phonetic context. Keep framing, compression and audio fixed. Include listening and an interruption mid-gesture. Stop if old speech survives the cutoff, if eyelids or mouth snap on resumption, or if the head freezes while awaiting text. Advance to the held-out R3 protocol only after the short independent test works.
+5. **Restore the compute margin in parallel.** Measure the new layer in the existing GPU benchmark. Compare GPU-resident composition and encoder handoff against today's readback and FFmpeg path. Profile the portrait warp and decoder, then test fixed voice conditioning reuse and single-owner scheduling. Repeat alternating isolated and simultaneous runs. The 30 fps file clock and the throughput of an isolated renderer cannot establish success on the shared GPU.
 
 ## The research bet
 

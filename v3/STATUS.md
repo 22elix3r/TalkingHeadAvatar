@@ -1,8 +1,14 @@
-# V3 implementation review • 28 December 2026
+# V3 implementation review • 29 December 2026
 
 **Next milestone — prove the shot with one approved fictional adult.** The current checkout has standalone experiments and an initial two-process GPU benchmark. It has no live audio-to-face driver, microphone conversation, streaming browser delivery or verified interruption at the speakers. The [V3 plan](../V3_ONE_AVATAR_PLAN.md) and [trial protocol](../docs/v3/TRIALS.md) define the exit criteria.
 
-## Expressive B revision
+## Current R1 decision • reference performance
+
+The user wants the level of acting in the supplied Nora demo. Static hand-authored controls alone have not met that bar. Start with the new `v3/artifacts/performance/voice_b/take.mp4`, then `compare_b.mp4` and `compare_reference.mp4` in the performance directory. Read [performance evidence and commands](../docs/v3/PERFORMANCE.md) and the [revised plan](../V3_ONE_AVATAR_PLAN.md#revision-after-the-nora-comparison). The reference transfer carries the demo soundtrack. B uses the unchanged audition audio, different words and retimed reference gestures. Both use offline information. The approved identity is unchanged. Human visual and voice review remain open.
+
+Both clips decoded in full, 368 and 1,098 validated events. B lip gap p95 increased from 7.8% to 14.3% of eye span. The side turn remains smaller than Nora's, and faster releases and body motion need review. The new standalone B render took 37.68 ms per frame on average through pipe write. This misses 30 fps. The GPU placement path is opt-in. No LAM assets were found in the local project or model caches and no LAM comparison has run. The full offline V3 suite passed 158 tests. Ruff passed.
+
+## Earlier expressive B revision
 
 The user accepted the earlier B lip timing but found the face emotionally flat and the mouth opening too small. Review `v3/artifacts/expressive_b/voice_b.mp4` and `compare.mp4` in that folder (previous left, revision right). The visual gate remains open. Run `flock v3/.gpu.lock python3 -m v3.motion.directed --expressive` to reproduce the standalone take. The comparison is a separate local edit.
 
@@ -78,7 +84,7 @@ See [portrait instructions](portrait/README.md) and [speech instructions](speech
 
 ## Next work in order
 
-1. **Review the revised motion.** Use the matched comparison and full clip above. Record remaining defects by timestamp. The silent test remains open until human review.
+1. **Review the reference transfer first.** If it fails, run the bounded LAM comparison before spending more time on hand controls. If it passes, replace the supplied motion with independently generated gestures and test fresh B lines. None of the reference data belongs in a qualifying run.
 2. **Rate the blind voice pilot.** Compare the four directions, then the matched delivery pairs. Keep the technical synthetic prompt separate from selection.
 3. **Recover the shared GPU budget.** Repeat the alternating benchmark after each optimization. Time completed encoded frames, GPU contention, memory, underruns and onset. Compare against isolated runs. Profile the renderer and cache fixed voice conditioning before reducing visual quality. Audition anonymized paired voice samples, including corrections, numbers and sustained speech, against matched controls.
 4. **Proceed to R3 after the shot works.** Drive that same character from actual PCM on held-out lines. Compare manually timed motion, teacher and low-lookahead retrieval. Require closure F1 ≥0.90 with the trial protocol and visual review. Next comes R4 browser playback and hard interruption, then R5 dialogue and R6 demo acceptance.
