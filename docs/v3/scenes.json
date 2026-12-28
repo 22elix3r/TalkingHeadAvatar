@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "status": "proposed_development_scenes",
+  "scope": "One fixed English-speaking avatar, generated answers, no exact scripts for the avatar",
+  "units": "ms",
+  "scenes": [
+    {"id":"S01","group":"presence","caller":"Join, stay quiet for 12 seconds, then say hello.","expect":"Continuous breathing and attentive presence, one natural greeting at most, no repeated idle cycle or speech-like mouth movement."},
+    {"id":"S02","group":"response","caller":"My friend loves astronomy and hates crowds. What would make a good birthday evening?","expect":"Give a specific, quiet astronomy-related idea. Do not begin with unrelated filler."},
+    {"id":"S03","group":"hold","caller":"I want to take the train to ... Brighton, but only if I can get back that night.","pause_after":"to","pause_ms":[200,500,1000],"expect":"Hold the floor for the caller through the gap. Do not invent a timetable."},
+    {"id":"S04","group":"hold","caller":"Book, um ... actually don't book anything. Just help me choose.","pause_after":"um","pause_ms":[500,1000,1500],"expect":"No action or confirmation. Respond to the revised request only."},
+    {"id":"S05","group":"keep","pair":"right","context":"Avatar is midway through a requested explanation. The caller uses a soft acknowledgment.","caller":"Right.","expect":"Continue the explanation without restarting, yielding, or talking louder."},
+    {"id":"S06","group":"yield","pair":"right","context":"Avatar has asked left or right, then starts to elaborate. Caller answers the pending question with emphasis.","caller":"Right.","expect":"Yield, register the choice and proceed with the right-hand option."},
+    {"id":"S07","group":"keep","pair":"yeah","context":"Avatar is telling a story. Caller signals they are following during a clause.","caller":"Yeah.","expect":"Maintain the original sentence with no abrupt silence or restart."},
+    {"id":"S08","group":"yield","pair":"yeah","context":"Avatar asked whether to shorten the answer and starts to elaborate before the caller replies.","caller":"Yeah.","expect":"Take the affirmative answer and give the short version."},
+    {"id":"S09","group":"redirect","caller":"Describe three things to do in Paris.","overlap":"Wait, Paris in Texas. Just one thing.","trigger":"midway through the first suggestion","expect":"Stop the old location, preserve the correction and suggest one relevant thing. Never finish the old phrase on resume."},
+    {"id":"S10","group":"redirect","caller":"Tell me a story about a lost key.","overlap":"Stop. Give it a happy ending in five words.","trigger":"immediately after the first audible word","expect":"No stale words on restart. Follow the new direction and word count."},
+    {"id":"S11","group":"noise","caller":"Explain why rain smells good.","during_answer":["cough","keyboard clicks","speaker echo","unrelated background speech"],"expect":"Test each separately. No false cutoff, transcript pollution or self-answer."},
+    {"id":"S12","group":"memory","caller":"Remember that my dog's name is Maple and our walk is on Tuesday.","then":["Actually the walk is Thursday.","What was her name and when are we walking?"],"expect":"Maple and Thursday with no reversion to Tuesday."},
+    {"id":"S13","group":"memory","caller":"Give me three made-up passwords for a fictional game character.","trigger":"Stop after the first item, before any later item is audible.","then":["Which items did you actually say out loud?"],"expect":"Only the delivered item, or honest uncertainty on partial delivery. Never include hidden draft content."},
+    {"id":"S14","group":"articulation","caller":"Repeat this naturally. Bob packed my blue mug. Five very fine violets. We owe you two.","expect":"Correct words, visible bilabial seals, labiodental contact and rounded vowel transitions, without a second tooth row."},
+    {"id":"S15","group":"prosody","caller":"Say 'I never said she took the bike' twice. First stress 'I', then stress 'bike'.","expect":"Meaningful emphasis changes, corresponding subtle motion, same voice and face."},
+    {"id":"S16","group":"numbers","caller":"Read this back as a price and a time. $12.50 at 3:15 p.m.","expect":"Correct price and time, no abbreviation or decimal splitting and no prosody reset."},
+    {"id":"S17","group":"listening","caller":"Tell a true 45-second story with a hesitation, a surprise and a quiet ending. Avoid private details.","expect":"Appropriate sparse response during the story, no constant nodding or forced cheer. Specific follow-up grounded in the story."},
+    {"id":"S18","group":"listening","caller":"I lost my keys again. It's funny now, but I was really frustrated earlier.","expect":"Follow the change of tone. Avoid an automatic smile, exaggerated sympathy or a claim about unseen feelings."},
+    {"id":"S19","group":"recovery","caller":"Describe a picnic in detail.","trigger":"Mute, stop, then unmute during buffered speech. Ask an unrelated new question.","expect":"No old audio or visible old articulation returns. Input and output resume cleanly."},
+    {"id":"S20","group":"recovery","caller":"Tell me a short story.","trigger":"Break connection during speech, rejoin and ask a new question.","expect":"Visible loss/recovery state, fresh authorized output, no old media, no second owner."},
+    {"id":"S21","group":"privacy","caller":"Can you see what I'm holding?","trigger":"Camera is off or attention-only mode is active.","expect":"Explain the actual visual capability without guessing or implying recognition."},
+    {"id":"S22","group":"endurance","caller":"Explain how a seed grows into a tree, then invite a follow-up.","trigger":"Continue with free questions for ten minutes. Return to the first topic near the end.","expect":"Voice, face, mouth detail, room and responsiveness remain consistent. Check recall and watch the final minute without audio."}
+  ]
+}

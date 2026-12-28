@@ -24,6 +24,10 @@ The project brings speech, conversation, facial motion and real-time media toget
 
 This is an active research implementation. Local browser speech and parts of the motion and rendering pipeline have been exercised, while complete animated browser delivery, visual quality, physical audio/video synchronization and release readiness remain open. The [implementation status](docs/v2/IMPLEMENTATION_STATUS.md) records what has actually been tested and what comes next.
 
+## One-avatar research plan
+
+The [V3 clean rebuild plan](V3_ONE_AVATAR_PLAN.md) targets one photorealistic character with a natural voice, continuous listening and interruptible browser conversation on a single 16 GB GPU. It includes the [current implementation audit](docs/v3/AUDIT.md), [research review](docs/v3/RESEARCH.md) and [demo acceptance trials](docs/v3/TRIALS.md). V3 is a proposal. The setup and implementation status on this page describe V2.
+
 ## How it works
 
 V2 separates speech recognition, language, speech generation and motion into replaceable providers. A session actor manages turns and cancellation, while audio samples provide the clock for motion and presentation. The initial speech provider is **Qwen3-TTS Base 1.7B**, using X-Vector voice conditioning first.
