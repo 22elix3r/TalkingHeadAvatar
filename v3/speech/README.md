@@ -31,6 +31,8 @@ No voice winner is claimed here. Human audition, Opus comparison, matched challe
 
 **Upstream `SHA256SUMS` note:** All binary weight files, `latent_stats.pt`, and tokenizer files match upstream `SHA256SUMS` byte-for-byte. Upstream commit `9e7be6817ceda3fd6474af4d089ca6227918ccec` updated `config.json` (git blob `c9e5d7af29404c2b6d33014828a743b99bdb9127`, SHA-256 `4c42e848c46928df388a90fe6d6d26934ff7506e494f3e315d547b6e3cd5ec26`) and `README.md` without regenerating its `SHA256SUMS` text file. `DOTS_SHA256SUMS` pins the true commit digests.
 
+The native backend verifies the pinned source tree before import and requires the weight digests. The probe writes raw diagnostics to `trace.jsonl` and validated events to `events.jsonl`. For listening tests, share only the generated `audition/blind/` directory. Its manifest uses paths relative to that directory. Keep `unblinded_key.json` private. Comparing multiple providers still requires a combined randomized set.
+
 ## Commands
 
 Run all commands from the repository root.
@@ -104,7 +106,9 @@ Note: `ref_only` and `pair` runs below used a freshly generated unconditional do
 
 *\*`dots_gpu_eager_uncond` ran before removing synchronous `gc.collect()` from `cancel()` and adding post-EOF KV release; subsequent runs measured `0.31–0.59 ms` cancel-to-stop and `0.0 MiB` allocated VRAM drift across all turns.*
 
-### Withheld continuation falsification (500 ms and 1,500 ms actual wall-clock holds)
+### Original withheld continuation runs
+
+The original unconditional run used both 500 and 1,500 ms holds. The original reference-only and paired runs used 500 ms. See [review results](../STATUS.md) for the repeat of the paired run at both durations. The detector estimates onset from signal energy. Human intelligibility and audible stop latency require separate tests.
 
 | Mode | K=3 TTS tokens | K=4 TTS tokens | K=6 TTS tokens | K=10 TTS tokens |
 | --- | --- | --- | --- | --- |

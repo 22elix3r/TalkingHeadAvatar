@@ -1,8 +1,12 @@
 # TalkingHeadAvatar development guidance
 
-## Project authority and scope
+## Current work on V3
 
-`main` contains V2. The V1 runtime and original history are preserved on `v1/legacy`; run the V1-only checks below from a separate V1 worktree. Preserve ignored legacy caches and unrelated local changes when switching branches.
+For avatar implementation or “continue”, start with [V3 status](v3/STATUS.md), [V3 guidance](v3/AGENTS.md), [the plan](V3_ONE_AVATAR_PLAN.md) and [the trial protocol](docs/v3/TRIALS.md). Use one fictional adult and one directed voice on the local 16 GB GPU. Voice selection is open. Keep V1 and V2 intact. The phase order, Qwen choice, enrollment requirements and older avatar skill procedures below belong to V2. Use V3's evidence and acceptance criteria for the current build.
+
+## V2 project authority and scope
+
+`main` also contains V2. The V1 runtime and original history are preserved on `v1/legacy`; run the V1-only checks below from a separate V1 worktree. Preserve ignored legacy caches and unrelated local changes when switching branches.
 
 For new V2 work, read `V2_RESEARCH_AND_BUILD_PLAN.md` and the relevant references in `docs/v2/`. The plan is a gated architecture, not proof of latency, quality or model fit. `docs/v2/V1_AUDIT.md` describes the actual legacy implementation and known failures. Preserve V1 unless the current task explicitly changes it; keep V2 dependencies and runtime separate.
 
