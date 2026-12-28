@@ -2,7 +2,17 @@
 
 **Next milestone — prove the shot with one approved fictional adult.** The current checkout has three standalone experiments. It has no live audio-to-face driver, microphone conversation, streaming browser delivery or verified interruption at the speakers. The [V3 plan](../V3_ONE_AVATAR_PLAN.md) and [trial protocol](../docs/v3/TRIALS.md) define the exit criteria.
 
-## What the review established
+## Current R1 candidate
+
+The user authorized hosted still generation for this step. The two source images were created with GPT Image and Gemini's built-in Nano Banana respectively. This relaxes the original local preparation target. Both room plates used GPT Image. The exact generator versions were unavailable. Subject masks, calibration, rendering and encoding ran locally. No generated assets or voice references enter Git.
+
+I selected the Gemini still for further work based on its directional daylight, clear eye edges and restrained expression. This was a visual choice between two samples. The default [manifest](character/manifest.json) points to its unapproved local pack. Review the still and silent clip with the user before changing the approval flag. Standard qualifying preflight must continue to fail until then.
+
+Both candidates ran through a five-yaw expression grid and 45 seconds of directed motion. The first automatic fit overcompressed the lips, squinted on blinks and failed rounding. A local sweep of LivePortrait latent directions informed by the [AdvancedLivePortrait expression editor](https://github.com/PowerHouseMan/ComfyUI-AdvancedLivePortrait/blob/main/nodes.py) yielded the shared sparse controls in the manifest. Judge the actual mouth shape even when optical flow reports distinct classes. The matched runs averaged 32.01 fps (GPT Image) and 31.60 fps (Gemini) offline, with 3 and 69 producer intervals over 33.33 ms respectively. These single runs cannot rank model speed or prove live playback.
+
+The side-by-side file at `v3/artifacts/r1/compare-ai.mp4` has GPT Image on the left and Gemini on the right. It predates the silhouette feathering change for the cheek seam. Use `v3/artifacts/r1/selected/ceiling_45s_silent.mp4` for the revised candidate. At frame 459 the pale wedge beside the cheek was reduced, but a faint doubled crease remains near the mouth. Check the cheek, ear, chin, eyes and mouth through turns. 122 tests passed with offline mode and plugin autoload disabled. No generated speech drives these clips.
+
+## Initial review before the character comparison
 
 | Area | Local evidence on the RTX 4070 Ti SUPER | Remaining risk |
 | --- | --- | --- |
@@ -35,7 +45,7 @@ See [portrait instructions](portrait/README.md) and [speech instructions](speech
 
 ## Next work in order
 
-1. **Choose the face.** Follow the [character preparation guide](../docs/v3/CHARACTER.md). Review one original fictional adult at call size and full size. Require relaxed closed lips, clear eyes, soft lighting and visible shoulders. Prepare the clean background, subject matte, crop, landmarks and provenance described in the [manifest](character/manifest.json). Keep human approval explicit.
+1. **Review the selected face.** Follow the [character preparation guide](../docs/v3/CHARACTER.md). Review one original fictional adult at call size and full size. Require relaxed closed lips, clear eyes, soft lighting and visible shoulders. Prepare the clean background, subject matte, crop, landmarks and provenance described in the [manifest](character/manifest.json). Keep human approval explicit.
 2. **Decide whether the face can carry a call.** Run preflight, calibration, the 25-cell grid and the silent 45 s clip. Inspect the encoded result at normal speed first. Check eyelids, gaze, teeth, lip closure, hairline, jaw and collar across yaw. Record defects by timestamp. After two failed source/control revisions, test the alternate representation in the plan.
 3. **Test the shared GPU budget early.** Run a single controlled benchmark with the fixed portrait and streaming speech simultaneously. Time completed encoded frames, GPU contention, memory, underruns and onset. Compare against isolated runs. Profile the renderer and cache fixed voice conditioning before reducing visual quality. Audition anonymized paired voice samples, including corrections, numbers and sustained speech, against matched controls.
 4. **Proceed to R3 after the shot works.** Drive that same character from actual PCM on held-out lines. Compare manually timed motion, teacher and low-lookahead retrieval. Require closure F1 ≥0.90 with the trial protocol and visual review. Next comes R4 browser playback and hard interruption, then R5 dialogue and R6 demo acceptance.

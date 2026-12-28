@@ -2,8 +2,8 @@
   "schema_version": 1,
   "role": "r1",
   "character_id": "v3_original_adult_01",
-  "character_status": "missing_awaiting_vetted_portrait",
-  "character_revision": "unfrozen-awaiting-vetted-portrait-r1",
+  "character_status": "fictional_candidate",
+  "character_revision": "banana01-gemini-v1",
   "vetted_by_human": false,
   "vetted_at_utc": null,
   "disclosure": {
@@ -150,35 +150,55 @@
     }
   },
   "character_pack": {
-    "local_root": "v3/.local/r1/character_pack",
+    "local_root": "v3/.local/r1/banana01",
     "required_for_qualifying_run": true,
     "assets": {
       "source_portrait": {
-        "status": "missing_awaiting_vetted_portrait",
-        "path": null,
-        "sha256": null,
-        "provenance": null,
-        "license_or_rights": null,
-        "requirements": "1280x720 (or higher 16:9) sRGB PNG of one original fictional adult in chest-up webcam framing, face height 320-400 px, neutral relaxed jaw, lips gently touching, visible sclera/eyelids, uncluttered hair, simple collar/shoulders, diffuse side lighting, reviewed at 100% and call size."
+        "status": "candidate",
+        "path": "master-720.png",
+        "sha256": "f8439a5ad4d1db38f0e5a1363b2ee350152cf57dfda0202aba628ba3f8ced25c",
+        "provenance": "Gemini built-in Nano Banana via T3, fictional adult, exact version undisclosed. 1344x756 JPEG converted to PNG then scaled to 720p.",
+        "license_or_rights": "project-generated fictional character for local research",
+        "requirements": "1280x720 (or higher 16:9) sRGB PNG of one original fictional adult in chest-up webcam framing, face height 320-400 px, neutral relaxed jaw, lips gently touching, visible sclera/eyelids, uncluttered hair, simple collar/shoulders, diffuse side lighting, reviewed at 100% and call size.",
+        "master_sha256": "1a73c82183414da3e078520ad2fc331285672ef6f1ecdfd8bcbaae005ffe5aeb"
       },
       "clean_backdrop": {
-        "status": "missing_awaiting_vetted_portrait",
-        "path": null,
-        "sha256": null,
-        "requirements": "1280x720 sRGB PNG of the clean room background behind the character for newly exposed region restoration during head/shoulder motion."
+        "status": "candidate",
+        "path": "plate-720.png",
+        "sha256": "9c2ae648bf2c0c07c4bb9d45ab66865044dae466fa2a298da032c0eb83c04e8a",
+        "requirements": "1280x720 sRGB PNG of the clean room background behind the character for newly exposed region restoration during head/shoulder motion.",
+        "provenance": "GPT Image edit of candidate, subject removed and plate center-cropped to 720p.",
+        "license_or_rights": "project-generated fictional character for local research"
       },
       "subject_matte": {
-        "status": "missing_awaiting_vetted_portrait",
-        "path": null,
-        "sha256": null,
-        "requirements": "1280x720 8-bit or 16-bit alpha matte separating hair, head, neck, collar, and shoulders from the backdrop with preserved opaque hairline details."
+        "status": "candidate",
+        "path": "alpha.png",
+        "sha256": "54f6415b45059d0093a793cbe5106356646f89500fef64cbbd8464710b171cef",
+        "requirements": "1280x720 8-bit or 16-bit alpha matte separating hair, head, neck, collar, and shoulders from the backdrop with preserved opaque hairline details.",
+        "provenance": "Local BiRefNet Portrait ONNX, threshold 0.5, 23 px elliptical trimap kernel, ViTMatte Small, grayscale uint16.",
+        "license_or_rights": "project-generated fictional character for local research"
       },
-      "roi_anchors_512": null,
+      "roi_anchors_512": {
+        "left_eye": [189, 246],
+        "right_eye": [322, 246],
+        "left_brow": [184, 207],
+        "right_brow": [326, 207],
+        "nose_tip": [256, 324],
+        "mouth_center": [256, 383],
+        "mouth_left": [196, 382],
+        "mouth_right": [312, 382],
+        "chin": [256, 469],
+        "left_cheek": [171, 318],
+        "right_cheek": [342, 318],
+        "hairline_top": [257, 88],
+        "left_ear": [109, 290],
+        "right_ear": [401, 290]
+      },
       "face_crop_transform": {
-        "status": "missing_awaiting_vetted_portrait",
-        "center_xy_px": [640.0, 290.0],
+        "status": "candidate",
+        "center_xy_px": [640, 293],
         "crop_size_px": 512.0,
-        "face_height_px": null,
+        "face_height_px": 379,
         "rotation_deg": 0.0,
         "requirements": "Manually verified similarity transform mapping the 512x512 LivePortrait moving region into the 1280x720 frame without InsightFace dependency."
       },
@@ -189,10 +209,10 @@
         "requirements": "Temporally stable linear-light feather masks protecting opaque hairline and defining jaw-to-collar/ear boundaries."
       },
       "shoulder_anchors": {
-        "status": "missing_awaiting_vetted_portrait",
-        "neck_pivot_xy": [640.0, 470.0],
-        "left_shoulder_xy": [470.0, 565.0],
-        "right_shoulder_xy": [810.0, 565.0],
+        "status": "candidate",
+        "neck_pivot_xy": [640, 502],
+        "left_shoulder_xy": [380, 562],
+        "right_shoulder_xy": [888, 562],
         "chest_breath_anchor_xy": [640.0, 640.0],
         "requirements": "Camera-space anchor points for layered torso/collar/shoulder mesh deformation and breathing."
       },
@@ -204,7 +224,7 @@
       },
       "calibration_pack": {
         "status": "missing_run_calibrate_after_portrait_vetted",
-        "path": "v3/.local/r1/character_pack/calibration.json",
+        "path": "v3/.local/r1/banana01/calibration.json",
         "basis_revision": null,
         "requirements": "Generated by `python -m v3.portrait.calibrate` against the vetted source portrait and verified LivePortrait weights."
       },
@@ -220,8 +240,21 @@
   "remediation_instructions": [
     "1. Produce or clear one original fictional photorealistic adult portrait (1280x720+ 16:9 sRGB PNG, chest-up webcam framing, face height 320-400 px, relaxed closed lips, clear eyes, simple collar, clean backdrop).",
     "2. Inspect the still at 100% and normal call size and sign off provenance and non-replication of any real individual.",
-    "3. Place immutable source assets under v3/.local/r1/character_pack/ (gitignored) and record SHA-256 digests, crop coordinates, ROI landmarks, and vetted_by_human=true in v3/character/manifest.json.",
+    "3. Check the private pack at character_pack.local_root and verify asset hashes. Record approval only after human review.",
     "4. Ensure verified KwaiVGI/LivePortrait human checkpoints exist under v3/.local/r1/weights/liveportrait/ matching all five pinned SHA-256 digests.",
     "5. Run `flock v3/.gpu.lock python -m v3.portrait.calibrate --manifest v3/character/manifest.json` followed by `flock v3/.gpu.lock python -m v3.bench.ceiling --manifest v3/character/manifest.json`."
-  ]
+  ],
+  "directed_basis": {
+    "jaw": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.003, 0.0, 0.0, 0.0, 0.0, 0.0, 0.049, 0.0, 0.0, 0.0, 0.0],
+    "seal": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.009, 0.0, 0.0, 0.0, 0.0],
+    "round": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.035, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.016, 0.0, 0.0, 0.0, 0.0, 0.005, 0.0, 0.0, 0.0, 0.0],
+    "spread": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.014, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.009],
+    "blink_l": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.025, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    "blink_r": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.025, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    "gaze_x": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.009, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.009, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    "gaze_y": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.004, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.004, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    "cheek": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.01, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.006, 0.0],
+    "squint": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.007, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.007, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    "labiodental": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.005, 0.0, 0.0, 0.0, 0.0, 0.004, 0.0, 0.0, 0.0, -0.016]
+  }
 }

@@ -117,3 +117,14 @@ HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python3 -m v3.bench.ceiling \
   --out-dir v3/artifacts/r1/ceiling_cpu_fixture \
   --allow-synthetic-fixture --analytic-only
 ```
+
+### Unapproved fictional candidate review
+
+The current [manifest](../character/manifest.json) records the selected local candidate. The original still, generated room plate and matte stay in the ignored pack. The explicit preview requires verified files, measured anchors, a character revision, provenance, `character_status` set to `fictional_candidate` and `vetted_by_human` set to false. It cannot pass the visual gate or fall back to a drawing.
+
+```sh
+flock v3/.gpu.lock python3 -m v3.bench.ceiling --preview-candidate \
+  --out-dir v3/artifacts/r1/candidate-repeat
+```
+
+Optional `directed_basis` entries override named controls with 63 scalar offsets in the human model's 21×3 expression order. Keep them tied to the reviewed source and weights. Calibration checks the norm, measures leakage on the replacement directions and hashes the resulting basis. Inspect the full clip when changing a mask or direction. An independent human decision is still required.
