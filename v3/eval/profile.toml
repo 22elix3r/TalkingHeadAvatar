@@ -1,0 +1,202 @@
+# V3 R0 Evaluation Profile
+# Clean rebuild for one original photorealistic adult character, one natural English voice,
+# and a single local 16 GB GPU (RTX 4070 Ti SUPER).
+#
+# All budgets and targets below are PROPOSED engineering contracts, NOT measured results.
+# Absent assets or unrun experiments remain open gates.
+
+schema_version = 1
+profile_id = "v3-one-avatar-local-rtx4070tis"
+status = "proposed_profile_unmeasured"
+description = "Single fictional adult photorealistic portrait, one natural English voice, local duplex call on one 16 GB GPU."
+
+[hardware]
+gpu_name = "NVIDIA GeForce RTX 4070 Ti SUPER"
+gpu_vram_observed_mib = 16376
+cpu_name = "AMD Ryzen 5 7600X"
+cpu_physical_cores = 6
+ram_usable_gib = 30
+vram_operating_ceiling_mib = 14080
+vram_reserve_mib = 2296
+swap_allowed_on_critical_path = false
+all_local_offline_required = true
+
+[hardware.vram_budget_mib]
+# Allocation targets (unmeasured end-to-end)
+desktop_browser_compositor = 2000
+tts_resident = 6400
+portrait_compositor = 3000
+audio_to_motion = 512
+media_encode_surfaces = 768
+shared_runtime_transient = 1400
+
+[hardware.cpu_thread_budget]
+media_ingress = 1
+asr_endpointing = 1
+llm_decode = 3
+browser_and_other = 1
+
+[shot]
+width = 1280
+height = 720
+fps = 30
+face_region_size = 512
+face_height_px_min = 320
+face_height_px_max = 400
+yaw_deg_limit = 12.0
+pitch_deg_limit = 7.0
+roll_deg_limit = 5.0
+ai_disclosure_visible = true
+
+[clock]
+presentation_sample_rate_hz = 48000
+audio_cadence_samples = 480          # exact 10 ms at 48 kHz
+video_cadence_samples = 1600         # exact 1/30 s at 48 kHz
+video_fps = 30
+capture_sample_rate_hz = 16000
+capture_cadence_samples = 320        # exact 20 ms at 16 kHz
+capture_preroll_ms = 200
+supported_source_rates_hz = [16000, 22050, 24000, 32000, 44100, 48000]
+dots_nominal_patch_samples_48k = 7680  # 160 ms at 48 kHz
+motion_feature_window_ms = 25
+motion_feature_hop_ms = 10
+motion_history_ms = 160
+motion_max_future_ms = 80
+
+[buffers]
+startup_pcm_lead_ms = 160
+prepared_target_min_ms = 160
+prepared_target_max_ms = 320
+prepared_cap_ms = 640
+irreversible_sender_audio_cap_ms = 40   # 1,920 samples at 48 kHz
+render_submission_cap_frames = 2
+video_capture_queue_cap_frames = 1
+surface_ring_min_count = 3
+
+[assets]
+scenes_path = "docs/v3/scenes.json"
+held_out_lines_path = "v3/eval/held_out_lines.json"
+character_manifest_path = "v3/character/manifest.json"
+character_manifest_owner = "r1"
+character_manifest_optional_in_r0 = true
+voice_direction_status = "frozen_direction_audio_pending_r2"
+
+[voice_direction]
+persona = "One original fictional adult conversational partner (warm, understated)"
+language = "en"
+accent = "unobtrusive natural conversational English"
+register = "conversational, credible low notes, audible natural breathing without hiss"
+forbidden_traits = [
+  "announcer_cadence",
+  "repeated_intonation_resets",
+  "clipped_consonants",
+  "metallic_tails",
+  "fabricated_laughter",
+  "uploaded_real_person_identity",
+]
+reference_audio_status = "absent_pending_r2"
+
+[targets]
+# Acceptance targets from docs/v3/TRIALS.md (all currently UNMEASURED)
+measurement_status = "target_unmeasured"
+
+# Warm response milestones on the same trace from annotated caller endpoint (ms)
+milestone_endpoint_ms = 250
+milestone_speakable_prefix_ms = 400
+milestone_pcm_160ms_and_motion_ms = 650
+milestone_first_encoded_frame_ms = 730
+milestone_user_presentation_ms = 950
+
+# Joint warm response latency (ms)
+response_warm_p50_ms = 650
+response_warm_p95_ms = 1000
+response_warm_p99_ms = 1500
+cold_join_after_model_ready_max_ms = 5000
+
+# Interruption / stop (ms)
+vocal_stop_p95_ms = 200
+vocal_stop_p99_ms = 350
+stale_output_after_resume_max = 0
+
+# A/V presentation sync (ms)
+av_abs_skew_p95_ms = 40
+av_abs_skew_p99_ms = 80
+av_skew_excursion_gt_80ms_max_duration_ms = 250
+
+# Picture & frame deadlines
+frame_deadline_hit_rate_min = 0.99
+unexplained_stall_max_ms = 100
+
+# Engineering targets at co-load
+render_compose_encode_p95_ms = 25.0
+render_compose_encode_p99_ms = 33.33
+tts_rtf_max = 0.7
+tts_first_160ms_pcm_p95_ms = 250.0
+
+# Conversational & articulation quality
+premature_commit_rate_max = 0.02
+false_cancel_rate_max = 0.02
+takeover_detection_min = 0.95
+matched_pair_success_min = 0.90
+contextual_task_completion_min = 0.90
+critical_readback_accuracy_min = 0.98
+closure_f1_min = 0.90
+
+# Statistical cohort & human evaluation requirements
+p95_min_eligible_turns = 1000
+p99_min_eligible_turns = 10000
+human_per_axis_median_min = 4.0
+human_mean_ci95_lower_min = 3.5
+human_min_raters = 12
+human_min_judgments_per_item = 5
+human_min_scenes = 30
+human_min_unscripted_callers = 10
+
+[model_anchors]
+# Metadata snapshots from docs/v3/RESEARCH.md (not downloaded or approved binaries)
+status = "metadata_snapshot_unverified_binary"
+
+[model_anchors.liveportrait]
+repo = "KwaiVGI/LivePortrait"
+revision = "82a4fa6735ca58432b6ce39301b4b9ee066dea47"
+license = "MIT (InsightFace detector separate)"
+
+[model_anchors.musetalk]
+repo = "TMElyralab/MuseTalk"
+revision = "b32b9e5e6dcb70f4c9206ca35d094a6e9eec5975"
+license = "MIT (Whisper/VAE/face tooling/HDTF tracked separately)"
+
+[model_anchors.dots_stts]
+repo = "dots-studio/dots.tts-mf-2steps-stts"
+revision = "9e7be6817ceda3fd6474af4d089ca6227918ccec"
+license = "Apache-2.0"
+
+[model_anchors.moss_tts_realtime]
+repo = "OpenMOSS-Team/MOSS-TTS-Realtime"
+revision = "42e27c5722254347ee2f0fc72bc9ef35fa14cc6f"
+license = "Apache-2.0"
+
+[model_anchors.moss_audio_tokenizer]
+repo = "OpenMOSS-Team/MOSS-Audio-Tokenizer"
+revision = "3cd226ba2947efa357ef453bcad111b6eafba782"
+license = "Apache-2.0"
+
+[model_anchors.voice_design]
+repo = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+revision = "5ecdb67327fd37bb2e042aab12ff7391903235d3"
+license = "Apache-2.0"
+
+[model_anchors.zipformer_en]
+repo = "csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26"
+revision = "672fbf1b30579d6585301139bb363f42a0ad4a24"
+license = "Apache-2.0"
+
+[model_anchors.smart_turn_v3]
+repo = "pipecat-ai/smart-turn-v3"
+revision = "f766f81d3cfdf7737ac64aad813d91bbfd56bf93"
+license = "BSD-2-Clause"
+
+[model_anchors.qwen3_4b_instruct]
+repo = "Qwen/Qwen3-4B-Instruct-2507"
+revision = "cdbee75f17c01a7cc42f958dc50907174af0554"
+license = "Apache-2.0"

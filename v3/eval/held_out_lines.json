@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "status": "proposed_held_out_evaluation_lines",
+  "split": "held_out",
+  "disjoint_policy": "Keep all lines below strictly disjoint from any motion search index or voice prompt transcript.",
+  "language": "en",
+  "lines": [
+    {
+      "id": "H01",
+      "category": "bilabial_closure",
+      "scene_ref": "S14",
+      "text": "Bob packed my blue mug before Monday morning."
+    },
+    {
+      "id": "H02",
+      "category": "labiodental_contact",
+      "scene_ref": "S14",
+      "text": "Five very fine violets survived the frost."
+    },
+    {
+      "id": "H03",
+      "category": "rounded_vowels",
+      "scene_ref": "S14",
+      "text": "We owe you two smooth wool coats soon."
+    },
+    {
+      "id": "H04",
+      "category": "chained_closures",
+      "scene_ref": "S14",
+      "text": "Pam bumped my plump map onto the bamboo bench."
+    },
+    {
+      "id": "H05",
+      "category": "prosody_contrast_a",
+      "scene_ref": "S15",
+      "text": "I never said she took the bike."
+    },
+    {
+      "id": "H06",
+      "category": "numbers_price_time",
+      "scene_ref": "S16",
+      "text": "That comes to $12.50, and the doors open at 3:15 p.m."
+    },
+    {
+      "id": "H07",
+      "category": "names_abbreviations",
+      "scene_ref": "S16",
+      "text": "Dr. Patel meets Maya Chen at 104 St. Clair Ave. on Oct. 14."
+    },
+    {
+      "id": "H08",
+      "category": "quiet_aside",
+      "scene_ref": "S18",
+      "text": "Honestly, I would skip the crowded museum and take the side trail instead."
+    },
+    {
+      "id": "H09",
+      "category": "tentative_answer",
+      "scene_ref": "S02",
+      "text": "I am not completely sure, though the ridge outside town stays dark after nine."
+    },
+    {
+      "id": "H10",
+      "category": "disagreement",
+      "scene_ref": "S18",
+      "text": "I don't think that timetable works; the last return train leaves twenty minutes earlier."
+    },
+    {
+      "id": "H11",
+      "category": "mid_sentence_repair",
+      "scene_ref": "S09",
+      "text": "We could go on Tuesday afternoon—actually, Thursday works better for everyone."
+    },
+    {
+      "id": "H12",
+      "category": "post_interrupt_restart",
+      "scene_ref": "S10",
+      "text": "Got it—Thursday evening, quiet spot, under twenty minutes from the station."
+    }
+  ]
+}
