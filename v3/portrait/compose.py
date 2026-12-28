@@ -24,6 +24,7 @@ from .contracts import (
     OUTPUT_WIDTH,
     VIDEO_FPS,
 )
+from .placement import SubjectPlacement, place_subject
 from .render import CharacterSourcePack, FaceCropTransform, ROIAnchors, build_synthetic_fixture_pack
 
 
@@ -409,6 +410,7 @@ class WholeShotCompositor:
         face_gpu_512: torch.Tensor | None,
         state: ControlState,
         torso: TorsoDynamicsState,
+        placement: SubjectPlacement | None,
     ) -> tuple[np.ndarray, float, float]:
         with torch.no_grad():
             roll_rad = math.radians(state.roll_deg)
@@ -469,6 +471,14 @@ class WholeShotCompositor:
             shot_lin[:, :, self._dy0 : self._dy0 + self._ch, self._dx0 : self._dx0 + self._cw] = (
                 fg * eff_w + bg * (1.0 - eff_w)
             )
+            if placement is not None:
+                # Account for coverage beyond the original matte on head turns.
+                loc_m.copy_(eff_w + (1.0 - eff_w) * loc_m)
+                shot_lin, warped_matte = place_subject(
+                    shot_lin, self._g_bg_lin, warped_matte, placement,
+                    (self._g_base_x, self._g_base_y),
+                    (self.pack.crop_transform.center_x, self.pack.crop_transform.center_y),
+                )
             u8_gpu = _torch_linear_to_srgb_u8(shot_lin[0]).permute(1, 2, 0).contiguous()
 
             # Sampled pure-background check (strided by 4 for sub-0.1ms diagnostic)
@@ -491,14 +501,17 @@ class WholeShotCompositor:
         stamp_disclosure: bool = False,
         evidence_class: str | None = None,
         face_gpu_512: torch.Tensor | None = None,
+        placement: SubjectPlacement | None = None,
     ) -> tuple[np.ndarray, CompositeDiagnostics]:
         """Composite 512x512 rendered region into 1280x720 shot in linear light."""
         t0 = time.perf_counter_ns()
+        if placement is not None and not self.use_cuda:
+            raise ValueError("The experimental placement path requires the CUDA compositor")
         torso = self._step_torso_dynamics(state)
         oral_max_alpha = 0.0
 
         if self.use_cuda:
-            frame_u8, seam_l1, bg_err = self._compose_cuda(face_rgb_512, face_gpu_512, state, torso)
+            frame_u8, seam_l1, bg_err = self._compose_cuda(face_rgb_512, face_gpu_512, state, torso, placement)
         else:
             if face_rgb_512.shape != (MOVING_REGION_SIZE, MOVING_REGION_SIZE, 3):
                 raise ValueError(f"Expected 512x512x3 face region, got {face_rgb_512.shape}")
