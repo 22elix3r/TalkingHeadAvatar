@@ -133,6 +133,16 @@ def test_ceiling_runner_fails_without_vetted_portrait_and_runs_cleanly_in_fixtur
     assert Path(report["artifacts"]["voiced_cue_mp4"]).is_file()
     assert len(report["artifacts"]["compression_comparison"]["keyframes"]) >= 1
 
+    from v3.eval.schema import read_jsonl, validate_trace_events
+
+    events = read_jsonl(out_dir / "events.jsonl")
+    assert validate_trace_events(events).ok
+    assert len(events) == 60 and events[-1]["end_sample"] == 60 * 1600
+    assert events[0]["trace_kind"] == "synthetic"
+    assert report["timing_ms"]["producer_gap_count"] == 59
+    assert report["timing_ms"]["presentation_deadlines_measured"] is False
+    assert report["gates"]["weights_sha256_and_safe_load"] == "OPEN"
+
     # Verify JSONL trace schema compliance
     trace_lines = (out_dir / "trace.jsonl").read_text(encoding="utf-8").strip().splitlines()
     assert len(trace_lines) == 60
