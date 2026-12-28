@@ -1545,7 +1545,7 @@ class DotsIncrementalUtterance:
         )
 
     def _accept_or_reject_epoch(self, callback_epoch: int, *, source: str) -> bool:
-        if self._cancelled or callback_epoch != self.epoch or not self._clock.is_epoch_current(callback_epoch):
+        if self._finished or self._cancelled or callback_epoch != self.epoch or not self._clock.is_epoch_current(callback_epoch):
             self._stale_callbacks_rejected += 1
             self._emit_trace(
                 event="stale_callback_rejected",
@@ -1750,8 +1750,8 @@ class DotsIncrementalUtterance:
 
     def push_text_token(self, token_id: int) -> list[AudioSpan]:
         """Push one TTS token ID and consume ALL audio returns (including empty vocoder yields)."""
-        if self._cancelled:
-            self._accept_or_reject_epoch(self.epoch, source="push_text_token_after_cancel")
+        if self._cancelled or not self._clock.is_epoch_current(self.epoch):
+            self._accept_or_reject_epoch(self.epoch, source="push_text_token_inactive")
             return []
         if self._finished:
             raise RuntimeError("Cannot push_text_token() after finish_text().")
@@ -1829,9 +1829,11 @@ class DotsIncrementalUtterance:
         holdback_tokens: int = 1,
     ) -> list[AudioSpan]:
         """Push incremental UTF-8 text via prefix-stable tokenizer into native push_text_token()."""
-        if self._cancelled:
-            self._accept_or_reject_epoch(self.epoch, source="push_text_delta_after_cancel")
+        if self._cancelled or not self._clock.is_epoch_current(self.epoch):
+            self._accept_or_reject_epoch(self.epoch, source="push_text_delta_inactive")
             return []
+        if self._finished:
+            raise RuntimeError("Cannot push_text_delta() after finish_text().")
         if self._text_feeder is None:
             self._text_feeder = IncrementalTextFeeder(
                 self._backend.tokenizer,
@@ -1852,6 +1854,8 @@ class DotsIncrementalUtterance:
             raise RuntimeError(
                 "Cannot call finish_text() on a cancelled utterance; cancelled audio must never drain."
             )
+        if not self._clock.is_epoch_current(self.epoch):
+            raise RuntimeError("Cannot drain a superseded utterance.")
         if self._finished:
             raise RuntimeError("finish_text() may only be called once per utterance.")
 
@@ -1871,7 +1875,7 @@ class DotsIncrementalUtterance:
         stream = self._native.finish_text()
         try:
             for raw_chunk in stream:
-                if self._cancelled:
+                if self._cancelled or not self._clock.is_epoch_current(self.epoch):
                     # Cancel fired mid-drain: stop immediately without draining remaining chunks.
                     self._accept_or_reject_epoch(self.epoch, source="finish_text_mid_cancel")
                     break
@@ -1892,7 +1896,7 @@ class DotsIncrementalUtterance:
             if callable(close_fn):
                 close_fn()
 
-        if self._cancelled:
+        if self._cancelled or not self._clock.is_epoch_current(self.epoch):
             return emitted
 
         # Sync decoded patch count if exposed by native session.
@@ -1915,6 +1919,9 @@ class DotsIncrementalUtterance:
             )
             if span is not None:
                 emitted.append(span)
+
+        if self._cancelled or not self._clock.is_epoch_current(self.epoch):
+            return emitted
 
         # Optional tagged right padding for short replies onto 10 ms frame grid (480 samples).
         if right_pad_to_10ms_frame and self._end_presentation_sample is not None:
@@ -1947,6 +1954,8 @@ class DotsIncrementalUtterance:
                 if self._on_audio is not None:
                     self._on_audio(pad_span)
 
+        if self._cancelled or not self._clock.is_epoch_current(self.epoch):
+            return emitted
         finish_service_ns = monotonic_ns() - t0
         self._finished = True
         self._outcome = "completed"
@@ -1984,6 +1993,9 @@ class DotsIncrementalUtterance:
         """Cancel immediately WITHOUT draining finish_text(), advance epoch, and destroy state."""
         if self._cancel_receipt is not None:
             return self._cancel_receipt
+        # A delayed cancel must never invalidate a newer turn or reset its KV workspace.
+        if self._finished or not self._clock.is_epoch_current(self.epoch):
+            raise RuntimeError("Cannot cancel a completed or superseded utterance.")
 
         t0 = monotonic_ns()
         # Advance epoch FIRST so all late callbacks immediately fail epoch checks before teardown.

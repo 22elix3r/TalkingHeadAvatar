@@ -327,3 +327,28 @@ def test_native_source_pin_rejects_wrong_checkout_before_import(tmp_path: Path) 
     (package / "__init__.py").write_text("raise AssertionError('must not import')\n")
     with pytest.raises(UnsafeArtifactError, match="Expected dots_tts"):
         verify_runtime_source(tmp_path)
+
+
+def test_superseded_cancel_cannot_reset_new_turn_and_eof_rejects_late_pcm() -> None:
+    backend = DotsFixtureBackend()
+    clock = TimelineClock()
+    old, current = [
+        DotsIncrementalUtterance(backend, clock, run_id="r", session_id="s", turn_id=turn)
+        for turn in ("old", "current")
+    ]
+    assert old.push_text_token(1) == []
+    with pytest.raises(RuntimeError, match="superseded"):
+        old.finish_text()
+    with pytest.raises(RuntimeError, match="superseded"):
+        old.cancel()
+    assert clock.active_epoch == current.epoch
+    assert not backend.sessions_created[0].aborted
+    for token in backend.tokenizer.encode("This is the current answer."):
+        current.push_text_token(token)
+    current.finish_text()
+    end = clock.next_sample
+    assert not current.inject_late_callback(np.ones(480))
+    with pytest.raises(RuntimeError, match="completed"):
+        current.cancel()
+    assert clock.next_sample == end
+    assert clock.active_epoch == current.epoch
