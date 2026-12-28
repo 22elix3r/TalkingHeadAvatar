@@ -278,26 +278,35 @@ class WholeShotCompositor:
         self._cw = min(crop_sz - self._sx0, OUTPUT_WIDTH - self._dx0)
         self._ch = min(crop_sz - self._sy0, OUTPUT_HEIGHT - self._dy0)
 
-        if crop_sz != MOVING_REGION_SIZE:
-            self._base_mask_placed = cv2.resize(self._face_blend_mask_512, (crop_sz, crop_sz), interpolation=cv2.INTER_LINEAR)
-            self._hair_keep_placed = cv2.resize(self._hairline_alpha_512, (crop_sz, crop_sz), interpolation=cv2.INTER_LINEAR)
+        self._whole_head = self.pack.evidence_class in (EVIDENCE_CANDIDATE, EVIDENCE_VETTED_REAL)
+        if self._whole_head:
+            # LivePortrait already renders the moving silhouette AND the room
+            # it reveals. A second, source-pose matte would cut through the
+            # moving jaw, mouth and eyes. Feather outside the swept head and
+            # into the collar, leaving the decoder in sole control of the face.
+            matte = self._src_matte[self._dy0:self._dy0 + self._ch, self._dx0:self._dx0 + self._cw]
+            outside = cv2.distanceTransform((matte < 0.1).astype(np.uint8), cv2.DIST_L2, 5)
+            y, x = np.ogrid[self._sy0:self._sy0 + self._ch, self._sx0:self._sx0 + self._cw]
+            scale = crop_sz / MOVING_REGION_SIZE
+            side = np.minimum(x, crop_sz - 1 - x) / (32 * scale)
+            # The crown is only ~16 px from the top of this crop. Extend
+            # the fade over the wall as the silhouette curves away, so a
+            # slight plate exposure mismatch cannot outline the crop.
+            top_fade = 12 * scale + np.minimum(2 * outside, 60 * scale)
+            vertical = np.minimum(y / top_fade, (crop_sz - 1 - y) / (28 * scale))
+            envelope = (64 * scale - outside) / (32 * scale)
+            t = np.clip(np.minimum(envelope, np.minimum(side, vertical)), 0, 1).astype(np.float32)
+            self._static_face_weight = t * t * (3 - 2 * t)
         else:
-            self._base_mask_placed = self._face_blend_mask_512
-            self._hair_keep_placed = self._hairline_alpha_512
-
-        # Outer hairline protection only in the soft transition ring so rolling head never ghosts double hair.
-        bm = self._base_mask_placed[self._sy0 : self._sy0 + self._ch, self._sx0 : self._sx0 + self._cw]
-        hk = self._hair_keep_placed[self._sy0 : self._sy0 + self._ch, self._sx0 : self._sx0 + self._cw]
-        self._static_face_weight = np.clip(bm * (1.0 - 0.55 * (1.0 - bm) * hk), 0.0, 1.0).astype(np.float32)
-        # The decoder can move the far cheek inside the still's silhouette on turns.
-        # Keep its background pixels out of the face by feathering inside the subject.
-        if self.pack.evidence_class in (EVIDENCE_CANDIDATE, EVIDENCE_VETTED_REAL):
-            distance = cv2.distanceTransform((self._src_matte > 0.85).astype(np.uint8), cv2.DIST_L2, 5)
-            inside = distance[self._dy0:self._dy0 + self._ch, self._dx0:self._dx0 + self._cw]
-            t = np.clip((inside - 20.0) / 40.0, 0.0, 1.0)
-            self._static_face_weight *= t * t * (3.0 - 2.0 * t)
-            bm = self._static_face_weight
-        self._seam_ring = ((bm > 0.15) & (bm < 0.85)).astype(bool)
+            # The drawing fixture supplies a face only, without a moving head.
+            bm = self._face_blend_mask_512
+            hk = self._hairline_alpha_512
+            if crop_sz != MOVING_REGION_SIZE:
+                bm = cv2.resize(bm, (crop_sz, crop_sz))
+                hk = cv2.resize(hk, (crop_sz, crop_sz))
+            weight = np.clip(bm * (1.0 - 0.55 * (1.0 - bm) * hk), 0.0, 1.0)
+            self._static_face_weight = weight[self._sy0:self._sy0 + self._ch, self._sx0:self._sx0 + self._cw]
+        self._seam_ring = (self._static_face_weight > 0.15) & (self._static_face_weight < 0.85)
 
         if self.use_cuda:
             self._init_cuda_buffers()
@@ -452,7 +461,7 @@ class WholeShotCompositor:
             fg = face_lin[:, :, self._sy0 : self._sy0 + self._ch, self._sx0 : self._sx0 + self._cw]
             bg = shot_lin[:, :, self._dy0 : self._dy0 + self._ch, self._dx0 : self._dx0 + self._cw]
             loc_m = warped_matte[:, :, self._dy0 : self._dy0 + self._ch, self._dx0 : self._dx0 + self._cw]
-            eff_w = (self._g_face_w * loc_m).clamp(0.0, 1.0)
+            eff_w = self._g_face_w if self._whole_head else self._g_face_w * loc_m
 
             seam_diff = (fg - bg).abs().mean(dim=1)[0]
             seam_l1 = float(seam_diff[self._g_seam_ring].mean().item()) if bool(self._g_seam_ring.any()) else 0.0
@@ -520,7 +529,7 @@ class WholeShotCompositor:
                 face_placed = face_lin
 
             local_matte = warped_matte[self._dy0 : self._dy0 + self._ch, self._dx0 : self._dx0 + self._cw]
-            eff_mask = np.clip(self._static_face_weight * local_matte, 0.0, 1.0)
+            eff_mask = self._static_face_weight if self._whole_head else self._static_face_weight * local_matte
             bg_roi = shot_lin[self._dy0 : self._dy0 + self._ch, self._dx0 : self._dx0 + self._cw]
             fg_roi = face_placed[self._sy0 : self._sy0 + self._ch, self._sx0 : self._sx0 + self._cw]
             seam_l1 = float(np.mean(np.abs(fg_roi[self._seam_ring] - bg_roi[self._seam_ring]))) if np.any(self._seam_ring) else 0.0

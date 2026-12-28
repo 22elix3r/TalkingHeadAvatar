@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
+import pytest
 
 from v3.portrait.compose import (
     OralInteriorAtlas,
@@ -17,6 +18,7 @@ from v3.portrait.compose import (
 )
 from v3.portrait.contracts import (
     ControlState,
+    EVIDENCE_CANDIDATE,
     EVIDENCE_FIXTURE_ANALYTIC,
     EVIDENCE_VETTED_REAL,
 )
@@ -105,13 +107,23 @@ def test_raw_vs_compressed_panel_metrics_and_fixture_banner() -> None:
     assert not np.array_equal(st_fix[:60, :, :], st_vet[:60, :, :])
 
 
-def test_candidate_blend_keeps_decoder_inside_subject() -> None:
-    from v3.portrait.contracts import EVIDENCE_CANDIDATE
-
-    pack = build_synthetic_fixture_pack(evidence_class=EVIDENCE_CANDIDATE)
-    x0, _ = pack.crop_transform.top_left()
+@pytest.mark.parametrize("evidence", [EVIDENCE_CANDIDATE, EVIDENCE_VETTED_REAL])
+def test_rotating_head_preserves_features_beyond_still_matte(evidence: str) -> None:
+    pack = build_synthetic_fixture_pack(evidence_class=evidence)
+    x0, y0 = pack.crop_transform.top_left()
     pack.subject_matte_720p[:] = 0
     pack.subject_matte_720p[:, x0 + 160:] = 1
     comp = WholeShotCompositor(pack)
-    row = comp._static_face_weight[256]
-    assert row[170] == 0 and 0 < row[200] < 1 and row[256] == 1
+    moving = np.full_like(pack.source_crop_512, 180)
+    # Eye and lip cross the original silhouette, cheek and chin move inside it.
+    moving[210:245, 140:200] = [20, 35, 50]
+    moving[360:392, 137:255] = [200, 60, 70]
+    frame, _ = comp.compose(moving, ControlState(yaw_deg=-12.0, roll_deg=4.0))
+    placed = frame[y0:y0 + 512, x0:x0 + 512]
+    np.testing.assert_array_equal(placed[175:480, 135:365], moving[175:480, 135:365])
+    np.testing.assert_array_equal(placed[:, :80], pack.clean_backdrop_720p[y0:y0 + 512, x0:x0 + 80])
+    weight = comp._static_face_weight
+    assert weight[256, 90] == 0 and 0 < weight[256, 112] < 1
+    assert weight[511, 256] == 0 and 0 < weight[497, 256] < 1
+    # Feather farther down over the wall than over the crown.
+    assert 0 < weight[16, 135] < weight[16, 256] == 1

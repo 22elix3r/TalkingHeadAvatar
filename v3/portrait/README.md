@@ -32,9 +32,11 @@ layered torso/shoulder/breathing motion, a 5×5 pose/expression grid, a continuo
   leakage penalties, safe range estimation, and distinct `/m/`, `/ɑ/`, `/u/`, `/f/` verification
   across `-12°`, `0°`, and `+12°` yaw.
 - [`v3/portrait/compose.py`](compose.py) — Exact IEC 61966-2-1 sRGB ↔ linear-light float32
-  compositor placing the 512² moving region into 1280×720 with camera-space hair/neck/collar/shoulder
-  mesh deformation (lagged shoulder follow + independent breathing), clean backdrop restoration,
-  opaque hairline preservation, an ablatable occlusion-masked oral interior atlas (`alpha == 0` at seal),
+  compositor placing the 512² moving region into 1280×720. For the fictional portrait,
+  LivePortrait owns the moving head through the ears, jaw and hairline. The transition
+  to the warped torso and room plate extends outside the original subject matte.
+  The drawing fixture retains its face-only mask. Other features include lagged
+  shoulder follow, independent breathing, an optional oral interior atlas (`alpha == 0` at seal),
   diagnostic crops, and side-by-side raw-vs-H.264 comparison panels.
 - [`v3/bench/ceiling.py`](../bench/ceiling.py) — End-to-end visual ceiling experiment runner
   producing the 5×5 grid, labiodental/bounds sheet, oral-interior ablation, 45 s 30 fps silent and
@@ -120,11 +122,11 @@ HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python3 -m v3.bench.ceiling \
 
 ### Unapproved fictional candidate review
 
-The current [manifest](../character/manifest.json) records the selected local candidate. The original still, generated room plate and matte stay in the ignored pack. The explicit preview requires verified files, measured anchors, a character revision, provenance, `character_status` set to `fictional_candidate` and `vetted_by_human` set to false. It cannot pass the visual gate or fall back to a drawing.
+The current [manifest](../character/manifest.json) records human approval of the still only. Use the normal run above. The original still, generated room plate and matte stay in the ignored pack. For a future unapproved portrait, point the preview at its own manifest with verified files, measured anchors, a character revision, provenance, `character_status` set to `fictional_candidate` and `vetted_by_human` set to false. A preview cannot pass the visual gate or fall back to a drawing.
 
 ```sh
 flock v3/.gpu.lock python3 -m v3.bench.ceiling --preview-candidate \
-  --out-dir v3/artifacts/r1/candidate-repeat
+  --manifest path/to/candidate.json --out-dir v3/artifacts/r1/candidate-repeat
 ```
 
 Optional `directed_basis` entries override named controls with 63 scalar offsets in the human model's 21×3 expression order. Keep them tied to the reviewed source and weights. Calibration checks the norm, measures leakage on the replacement directions and hashes the resulting basis. Inspect the full clip when changing a mask or direction. An independent human decision is still required.

@@ -771,7 +771,9 @@ class LivePortraitRenderer:
         t0 = time.perf_counter_ns()
         delta_t = torch.from_numpy(delta_exp.astype(np.float32)).unsqueeze(0).to(self.device, non_blocking=True)
         pitch_t = torch.tensor([[self.cache.pitch_neutral_deg + cpitch]], dtype=torch.float32, device=self.device)
-        yaw_t = torch.tensor([[self.cache.yaw_neutral_deg + cyaw]], dtype=torch.float32, device=self.device)
+        # Positive control yaw faces camera-right. LivePortrait's native
+        # positive yaw faces camera-left. Keep the estimated source pose native.
+        yaw_t = torch.tensor([[self.cache.yaw_neutral_deg - cyaw]], dtype=torch.float32, device=self.device)
         roll_t = torch.tensor([[self.cache.roll_neutral_deg + croll]], dtype=torch.float32, device=self.device)
 
         assert self.cache.kp_canonical is not None

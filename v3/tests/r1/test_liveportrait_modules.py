@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import numpy as np
 import torch
 
@@ -140,5 +142,10 @@ def test_liveportrait_renderer_caches_source_features_and_rotates_3_surfaces() -
         slots.append(reg.surface_idx)
         if i == 0:
             assert reg.applied_pose_deg == (12.0, -7.0, 5.0)
+    # Camera-right control yaw decreases native yaw relative to the source.
+    with patch("v3.portrait.render.transform_keypoint", wraps=transform_keypoint) as transform:
+        renderer.render_delta_exp(np.zeros((21, 3), np.float32), yaw_deg=8.0)
+        native_yaw = transform.call_args.args[2]
+        assert abs(native_yaw.item() - (cache.yaw_neutral_deg - 8.0)) < 1e-5
     assert slots == [0, 1, 2, 0]
     assert f_calls["count"] == 1

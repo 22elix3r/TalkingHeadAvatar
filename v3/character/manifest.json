@@ -2,10 +2,10 @@
   "schema_version": 1,
   "role": "r1",
   "character_id": "v3_original_adult_01",
-  "character_status": "fictional_candidate",
+  "character_status": "fictional_appearance_approved",
   "character_revision": "banana01-gemini-v1",
-  "vetted_by_human": false,
-  "vetted_at_utc": null,
+  "vetted_by_human": true,
+  "vetted_at_utc": "2026-12-28T14:09:56Z",
   "disclosure": {
     "required": true,
     "label": "AI Character (Local Research Demo)",
@@ -154,7 +154,7 @@
     "required_for_qualifying_run": true,
     "assets": {
       "source_portrait": {
-        "status": "candidate",
+        "status": "appearance_approved",
         "path": "master-720.png",
         "sha256": "f8439a5ad4d1db38f0e5a1363b2ee350152cf57dfda0202aba628ba3f8ced25c",
         "provenance": "Gemini built-in Nano Banana via T3, fictional adult, exact version undisclosed. 1344x756 JPEG converted to PNG then scaled to 720p.",
@@ -203,7 +203,7 @@
         "requirements": "Manually verified similarity transform mapping the 512x512 LivePortrait moving region into the 1280x720 frame without InsightFace dependency."
       },
       "boundary_masks": {
-        "status": "missing_awaiting_vetted_portrait",
+        "status": "derived_from_subject_matte_at_load",
         "hairline_alpha_path": null,
         "ear_neck_collar_mask_path": null,
         "requirements": "Temporally stable linear-light feather masks protecting opaque hairline and defining jaw-to-collar/ear boundaries."
