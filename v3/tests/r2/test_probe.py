@@ -33,7 +33,7 @@ def test_probe_cli_fixture_full_suite_and_audition_bundle(tmp_path: Path) -> Non
 
     summary_path = out_dir / "summary.json"
     trace_path = out_dir / "trace.jsonl"
-    manifest_path = out_dir / "audition" / "audition_manifest.json"
+    manifest_path = out_dir / "audition" / "blind" / "audition_manifest.json"
     key_path = out_dir / "audition" / "unblinded_key.json"
     assert summary_path.is_file()
     assert trace_path.is_file()
@@ -71,6 +71,15 @@ def test_probe_cli_fixture_full_suite_and_audition_bundle(tmp_path: Path) -> Non
     assert cancel["epoch_strictly_advanced"] is True
     assert cancel["timeline_contiguous_across_cancel"] is True
 
+    from v3.eval.schema import read_jsonl, validate_trace_events
+
+    canonical = read_jsonl(out_dir / "events.jsonl")
+    assert validate_trace_events(canonical).ok
+    cancel_event = next(r for r in canonical if r["event"] == "cancel.commit")
+    assert cancel_event["epoch"] > cancel_event["metadata"]["cancelled_epoch"]
+    assert any(r["event"] == "tts.chunk" for r in canonical)
+    assert not any(r["event"] == "audio.emit" for r in canonical)
+
     # Verify JSONL trace schema
     rows = [json.loads(line) for line in trace_path.read_text(encoding="utf-8").splitlines()]
     assert rows[0]["record_type"] == "run_header"
@@ -85,8 +94,10 @@ def test_probe_cli_fixture_full_suite_and_audition_bundle(tmp_path: Path) -> Non
     assert manifest["voice_winner_claimed"] is False
     assert manifest["blind_human_rating_status"] == "pending_independent_listeners"
     assert len(manifest["clips"]) >= 6
+    assert "model_repo" not in manifest and "conditioning_mode" not in manifest
     for clip in manifest["clips"]:
-        wav_p = Path(clip["wav_path"])
+        wav_p = manifest_path.parent / clip["wav_path"]
+        assert wav_p.name == clip["blind_id"] + ".wav"
         assert wav_p.is_file()
         with wave.open(str(wav_p), "rb") as wf:
             assert wf.getframerate() == 48_000

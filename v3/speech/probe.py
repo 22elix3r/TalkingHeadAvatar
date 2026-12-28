@@ -24,7 +24,7 @@ import json
 import platform
 import random
 import subprocess
-import sys
+import shutil
 import time
 import wave
 from dataclasses import asdict, dataclass
@@ -34,6 +34,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
+from v3.eval.probe_trace import export_events
 from v3.speech.contracts import (
     PRESENTATION_SAMPLE_RATE,
     AudioSpan,
@@ -773,12 +774,16 @@ def run_probe_suite(
         rng.shuffle(shuffled)
         blind_items: list[dict[str, Any]] = []
         key_items: list[dict[str, Any]] = []
+        blind_dir = audition_dir / "blind"
+        blind_dir.mkdir(exist_ok=True)
         for idx, entry in enumerate(shuffled, start=1):
             blind_id = f"clip_{idx:03d}"
+            blind_wav = blind_dir / f"{blind_id}.wav"
+            shutil.copyfile(entry["wav"]["path"], blind_wav)
             blind_items.append(
                 {
                     "blind_id": blind_id,
-                    "wav_path": entry["wav"]["path"],
+                    "wav_path": blind_wav.name,
                     "duration_ms": entry["wav"]["duration_ms"],
                     "sample_rate": entry["wav"]["sample_rate"],
                     "sha256": entry["wav"]["sha256"],
@@ -797,21 +802,15 @@ def run_probe_suite(
                 }
             )
         manifest_obj = {
-            "run_id": run_id,
-            "trace_kind": backend.trace_kind,
-            "model_repo": backend.model_repo,
-            "model_revision": backend.model_revision,
-            "conditioning_mode": conditioning_mode,
-            "prompt_provenance": prompt_provenance,
             "blind_human_rating_status": "pending_independent_listeners",
             "voice_winner_claimed": False,
             "clips": blind_items,
         }
-        m_path = audition_dir / "audition_manifest.json"
+        m_path = blind_dir / "audition_manifest.json"
         k_path = audition_dir / "unblinded_key.json"
         m_path.write_text(json.dumps(manifest_obj, indent=2, sort_keys=True), encoding="utf-8")
         k_path.write_text(
-            json.dumps({"run_id": run_id, "key": key_items}, indent=2, sort_keys=True),
+            json.dumps({"run_id": run_id, "model_repo": backend.model_repo, "model_revision": backend.model_revision, "key": key_items}, indent=2, sort_keys=True),
             encoding="utf-8",
         )
         audition_manifest_path = str(m_path)
@@ -836,6 +835,7 @@ def run_probe_suite(
         "schema_version": 1,
         "header": header_metadata,
         "trace_path": str(trace_path),
+        "events_path": str(export_events(trace_path)),
         "audition_manifest_path": audition_manifest_path,
         "audition_key_path": audition_key_path,
         "final_timeline_sample_48k": clock.next_sample,
@@ -936,11 +936,6 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Run full probe suite or quick subset.",
     )
     parser.add_argument("--skip-audition", action="store_true", help="Skip writing audition WAVs.")
-    parser.add_argument(
-        "--no-verify-hashes",
-        action="store_true",
-        help="Skip SHA-256 verification (not recommended; config and pickle safety checks still run).",
-    )
     return parser.parse_args(argv)
 
 
@@ -960,7 +955,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             optimize=args.optimize,
             max_generate_length=args.max_generate_length,
             warmup_on_optimize=args.warmup_on_optimize,
-            verify_hashes=not args.no_verify_hashes,
             seed=args.seed,
         )
     else:

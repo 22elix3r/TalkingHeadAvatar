@@ -782,6 +782,26 @@ def _normalize_pcm_output(raw_chunk: Any) -> list[np.ndarray]:
     return [arr] if len(arr) > 0 else []
 
 
+def verify_runtime_source(src: Path) -> None:
+    """Require the pinned dots_tts tree before allowing its Python imports."""
+    package = src / "dots_tts"
+    digest = hashlib.sha256()
+    for path in sorted(package.rglob("*"), key=str):
+        if path.is_symlink():
+            raise UnsafeArtifactError(f"Unexpected symlink in dots_tts: {path}")
+        if path.is_file() and "__pycache__" not in path.parts:
+            digest.update(path.relative_to(src).as_posix().encode() + b"\0")
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+    # Relative paths + binary file digests from the source archive at DOTS_SOURCE_COMMIT.
+    if digest.hexdigest() != "a3b9bd6c3b2a560d38aadb1889583eaa7ff2a5138d50b3e9875627fda157f879":
+        raise UnsafeArtifactError(f"Expected dots_tts at {DOTS_SOURCE_COMMIT} under {src}")
+    for name, module in tuple(sys.modules.items()):
+        if name == "dots_tts" or name.startswith("dots_tts."):
+            origin = getattr(module, "__file__", None)
+            if not origin or not Path(origin).resolve().is_relative_to(package.resolve()):
+                raise UnsafeArtifactError(f"Conflicting imported module {name}")
+
+
 class DotsNativeBackend:
     """Real native incremental adapter wrapping pinned DotsTtsRuntimeDoubleStreaming."""
 
@@ -795,7 +815,6 @@ class DotsNativeBackend:
         max_generate_length: int = 500,
         max_sequence_length: int = 2048,
         warmup_on_optimize: bool = False,
-        verify_hashes: bool = True,
         seed: int = 42,
     ) -> None:
         self.model_dir = Path(model_dir).expanduser().resolve()
@@ -818,7 +837,7 @@ class DotsNativeBackend:
 
         self.verification = verify_dots_artifact_dir(
             self.model_dir,
-            verify_hashes=verify_hashes,
+            verify_hashes=True,
             validate_tensors_with_torch=True,
         )
         if not self.verification.ok:
@@ -827,10 +846,9 @@ class DotsNativeBackend:
                 + json.dumps(self.verification.to_dict(), sort_keys=True)
             )
 
-        if self.dots_src_dir.is_dir():
-            src_str = str(self.dots_src_dir)
-            if src_str not in sys.path:
-                sys.path.insert(0, src_str)
+        verify_runtime_source(self.dots_src_dir)
+        if sys.path[0] != str(self.dots_src_dir):
+            sys.path.insert(0, str(self.dots_src_dir))
 
         import torch
         from dots_tts.runtime_double_streaming import DotsTtsRuntimeDoubleStreaming

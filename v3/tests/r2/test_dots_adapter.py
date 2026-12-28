@@ -317,3 +317,13 @@ def test_verify_dots_artifact_dir_detects_missing_config_mismatch_and_bad_hash(
     assert not rep.ok
     assert any("initial_lookahead" in err for err in rep.config_errors)
     assert "config.json" in rep.hash_mismatches
+
+
+def test_native_source_pin_rejects_wrong_checkout_before_import(tmp_path: Path) -> None:
+    from v3.speech.dots import verify_runtime_source
+
+    package = tmp_path / "dots_tts"
+    package.mkdir()
+    (package / "__init__.py").write_text("raise AssertionError('must not import')\n")
+    with pytest.raises(UnsafeArtifactError, match="Expected dots_tts"):
+        verify_runtime_source(tmp_path)
