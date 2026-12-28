@@ -14,7 +14,7 @@ test = ["pytest>=8.0", "numpy", "scipy", "torch", "opencv-python-headless"]
 
 # Explicit source layout prevents setuptools from discovering local experiment data.
 [tool.setuptools]
-packages = ["v3", "v3.eval", "v3.bench", "v3.portrait", "v3.speech"]
+packages = ["v3", "v3.eval", "v3.bench", "v3.motion", "v3.portrait", "v3.speech"]
 package-dir = {v3 = "."}
 include-package-data = false
 

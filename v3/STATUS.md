@@ -2,6 +2,14 @@
 
 **Next milestone — prove the shot with one approved fictional adult.** The current checkout has standalone experiments and an initial two-process GPU benchmark. It has no live audio-to-face driver, microphone conversation, streaming browser delivery or verified interruption at the speakers. The [V3 plan](../V3_ONE_AVATAR_PLAN.md) and [trial protocol](../docs/v3/TRIALS.md) define the exit criteria.
 
+## Voice B and motion review
+
+The user liked B and found the original voiced pilot's movement unnatural. Both final selections remain open. Watch `v3/artifacts/directed_b/voice_b.mp4` for B with the portrait, then `v3/artifacts/pilot_retake/compare.mp4` for the original technical voice with old and revised animation side by side. The original remains available for comparison.
+
+[Directed takes](motion/directed.py) are offline performances tied to exact WAV hashes. From the repository root, run `flock v3/.gpu.lock python3 -m v3.motion.directed` for B or append `--retake` for the same 6.4 s pilot audio. Both need the vetted assets and rotation_final calibration. B uses the two original blind WAVs at 0.6 and 5.8 s with no retiming. Hand marks used waveform inspection and local facebook/hubert-large-ls960-ft CTC letter peaks as timing hints. The pilot retake uses the existing offline phone annotation. Neither path drives arbitrary speech.
+
+The original repeatedly suppressed the jaw as seal increased, with a large single-frame reversal on “Bob”. Here a continuous, smoothed jaw curve and brief consonant contacts feed the calibrated control priorities once. Small phrase gestures replace the yaw sweep. On the same 192 decoded frames, MediaPipe 0.10.33 landmarks 13 and 14 in the 512 px crop gave p95 absolute frame-to-frame lip gap changes of 7.93 px originally and 3.35 px on retake (max 16.89 and 8.82). Peak opening also shrank from 17.22 to 11.33 px. Check for under-articulation as well as snapping. All eight B contact samples had absolute estimated opening below 0.4 px. Master and decoded AAC waveforms aligned at zero correlation lag for both takes. This checks mux timing only. It provides no perceptual sync score or motion approval.
+
 ## Integrated pilot results
 
 - [Blind audition](../docs/v3/VOICE_AUDITION.md) has four synthetic voice directions, five lines and 20 matched delivery pairs. All 60 blind WAVs decoded at 48 kHz. Begin with `v3/artifacts/voice_audition/pilot_v1/blind/README.md`. Keep voice selection open for human review. Only dots was compared across delivery modes.
