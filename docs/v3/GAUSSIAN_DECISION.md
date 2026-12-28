@@ -2,7 +2,7 @@
 
 29 December 2026 · V3 R1 research decision · [Plan](../../V3_ONE_AVATAR_PLAN.md) · [Previous takes](PERFORMANCE.md) · [Trial rules](TRIALS.md)
 
-**Run one comparison with UIKA against the approved LivePortrait identity.** Keep the camera, hair silhouette, room, clothing and Voice B recording as close as the two representations allow. Give Blender a specific job only if the comparison reveals a repairable anatomical defect. Keep the motion experiment independent of this decision.
+**Run a comparison with UIKA against the approved LivePortrait identity.** The [FlexAvatar++ follow-up](FLEXAVATAR.md) adds one expression-conditioned comparator, FLEX-1, and a conditional LoRA experiment. Keep the camera, hair silhouette, room, clothing and Voice B recording as close as the two representations allow. Give Blender a specific job only if the comparison reveals a repairable anatomical defect. Keep the motion experiment independent of this decision.
 
 The user found the full performance transfer short of Nora quality. In that experiment the input already supplied realistic gestures. The source yaw range of 13.74° became 10.36°, while horizontal displacement increased. A tighter yaw limit, exaggerated placement, an imperfect drive signal and image warping could all contribute. A better 3D representation could recover rotation without translating the whole head. It cannot decide when to look away. The [earlier B take](PERFORMANCE.md) also used known line timings and future audio. Neither diagnostic establishes spontaneous acting.
 

@@ -4,7 +4,7 @@
 
 ## Current R1 decision • compare a rigged Gaussian head
 
-The user judged the transfer below the desired quality. The [29 December decision and source audit](../docs/v3/GAUSSIAN_DECISION.md) selects UIKA for one comparison against LivePortrait. LAM is a fallback if UIKA cannot be provisioned or safely driven. Blender is reserved for targeted anatomy or collar work after the geometry test. This is a research decision only. No 3D checkpoint was installed, no 3D take was rendered, and no R1 gate passed.
+The user judged the transfer below the desired quality. The [29 December decision and source audit](../docs/v3/GAUSSIAN_DECISION.md) selects UIKA as the rigged control against LivePortrait. The [FlexAvatar++ audit](../docs/v3/FLEXAVATAR.md) adds a bounded test of Kirschstein’s FLEX-1 for expression detail. It is a separate model. The original ++ LoRA adapts offline view generation. Only the Wan header and adapter sizing check has run. LAM is a fallback if UIKA cannot be provisioned or safely driven. Blender is reserved for targeted anatomy or collar work after the geometry test. This is a research decision only. No 3D checkpoint was installed, no 3D take was rendered, and no R1 gate passed.
 
 ## Previous reference performance
 
@@ -88,7 +88,7 @@ See [portrait instructions](portrait/README.md) and [speech instructions](speech
 
 ## Next work in order
 
-1. **Run the [3D head comparison](../docs/v3/GAUSSIAN_DECISION.md#acceptance-sequence).** Verify assets, compare the stock and cached heads, then check drift, teeth and eyes before the full B shot. Score novel listening and speech independently from the renderer. None of the reference data belongs in a qualifying run.
+1. **Run the [3D head comparison](../docs/v3/GAUSSIAN_DECISION.md#acceptance-sequence).** Follow the [matched trial](../docs/v3/FLEXAVATAR.md#local-reproduction-plan). Verify assets, compare stock and cached UIKA and unfitted and fitted FLEX-1, then check drift, teeth and eyes before the full B shot. Score novel listening and speech independently from the renderer. None of the reference data belongs in a qualifying run.
 2. **Rate the blind voice pilot.** Compare the four directions, then the matched delivery pairs. Keep the technical synthetic prompt separate from selection.
 3. **Recover the shared GPU budget.** Repeat the alternating benchmark after each optimization. Time completed encoded frames, GPU contention, memory, underruns and onset. Compare against isolated runs. Profile the renderer and cache fixed voice conditioning before reducing visual quality. Audition anonymized paired voice samples, including corrections, numbers and sustained speech, against matched controls.
 4. **Proceed to R3 after the shot works.** Drive that same character from actual PCM on held-out lines. Compare manually timed motion, teacher and low-lookahead retrieval. Require closure F1 ≥0.90 with the trial protocol and visual review. Next comes R4 browser playback and hard interruption, then R5 dialogue and R6 demo acceptance.

@@ -1,6 +1,6 @@
 # What to borrow from current live-avatar research
 
-Evidence reviewed **28 December 2026**. [Build decision](../../V3_ONE_AVATAR_PLAN.md) · [Local evidence](AUDIT.md) · [Validation](TRIALS.md)
+Original review **28 December 2026** · [FlexAvatar++ and LoRA resource audit, 29 December](FLEXAVATAR.md). [Build decision](../../V3_ONE_AVATAR_PLAN.md) · [Local evidence](AUDIT.md) · [Validation](TRIALS.md)
 
 The useful unit of comparison is the **live call**. Five operations are often collapsed into “real time” in demos. Check how much speech is required before generation, when the first useful pixels leave the model, whether rendering keeps up, how much audio is already irrevocable, and what the participant actually hears and sees. A system can be excellent at one and poor at the others.
 
