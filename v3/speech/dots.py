@@ -1,0 +1,2113 @@
+"""Native incremental adapter for dots-studio/dots.tts-mf-2steps-stts and safe artifact loading.
+
+Implements R2 requirements from V3_ONE_AVATAR_PLAN.md §1.3, docs/v3/RESEARCH.md, and
+docs/v3/TRIALS.md:
+- Pinned model revision (9e7be6817ceda3fd6474af4d089ca6227918ccec) and source commit
+  (4cf7d6b13f42066f97784e7d7cf2a9ed5f956997) with SHA256SUMS verification.
+- Safe tensor-only loading of latent_stats.pt via static pickle opcode allowlist +
+  enforced weights_only=True (preventing upstream weights_only=False execution).
+- Exact dots STTS interleave quota schedule (3, 1, 2, 1, 2, ...) for buffered_ratio.
+- Consumes ALL push_text_token returns (including None / empty vocoder yields),
+  one normal finish_text() drain with tail handling, useful speech vs initial silence
+  accounting, stateful conversion onto the shared 48 kHz timeline, cancel WITHOUT drain,
+  contaminated state teardown, and epoch-fenced stale callback rejection.
+- Deterministic offline fixture backend clearly marked trace_kind="synthetic_fixture".
+"""
+
+from __future__ import annotations
+
+import contextlib
+import gc
+import hashlib
+import json
+import math
+import pickletools
+import struct
+import subprocess
+import sys
+import time
+import zipfile
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Iterator, Protocol, Sequence
+
+import numpy as np
+
+from v3.speech.contracts import (
+    AUDIO_FRAME_SAMPLES_10MS,
+    PRESENTATION_SAMPLE_RATE,
+    AudioSpan,
+    ChunkKind,
+    JsonlTraceWriter,
+    SpeechOnsetDetector,
+    StatefulResampler,
+    TimelineClock,
+    TraceEvent,
+    TraceKind,
+    compute_useful_speech_horizons,
+    monotonic_ns,
+    samples_to_ms,
+)
+from v3.speech.text_stream import IncrementalTextFeeder, TokenizerProtocol
+
+# ---------------------------------------------------------------------------
+# Pinned provenance constants (docs/v3/RESEARCH.md §4-5)
+# ---------------------------------------------------------------------------
+
+DOTS_MODEL_REPO: str = "dots-studio/dots.tts-mf-2steps-stts"
+DOTS_MODEL_REVISION: str = "9e7be6817ceda3fd6474af4d089ca6227918ccec"
+DOTS_SOURCE_REPO: str = "https://github.com/studio-dots-ai/dots.tts"
+DOTS_SOURCE_COMMIT: str = "4cf7d6b13f42066f97784e7d7cf2a9ed5f956997"
+DOTS_LICENSE: str = "Apache-2.0"
+DOTS_PARAMETER_COUNT: int = 2_198_091_778
+
+DOTS_DEFAULT_LOCAL_SOURCE: Path = (
+    Path("v3/.local/r2/src")
+    / f"dots.tts-{DOTS_SOURCE_COMMIT}"
+    / "src"
+)
+DOTS_DEFAULT_LOCAL_MODEL: Path = Path("v3/.local/r2/models/dots.tts-mf-2steps-stts")
+
+# Verified SHA-256 digests for dots-studio/dots.tts-mf-2steps-stts@9e7be6817ceda3fd6474af4d089ca6227918ccec.
+# Note: all binary weight/tokenizer/stats files match upstream SHA256SUMS exactly.
+# Upstream commit 9e7be681 updated config.json (git blob c9e5d7af...) and README.md
+# (git blob 7bae8cb5...) without regenerating its SHA256SUMS text file; true pinned
+# commit digests are recorded below.
+DOTS_SHA256SUMS: dict[str, str] = {
+    ".gitattributes": "34448b82c17d60fec9b65b1f093c115ddbaadc04beb1b0140b6bfed2e012a930",
+    "README.md": "09c98368b05232ce051276bfd72c5d7524e72ddbabe329cf27039393444aa1c9",
+    "added_tokens.json": "1268ec3933b675b8ff4ddf688f2a6088795a122da8693645bf00a1232c4c8422",
+    "chat_template.jinja": "44d5f08f3f72b837eaad09f13a54c1f9f4eb58d75240334548b7fd52a5437fa5",
+    "config.json": "4c42e848c46928df388a90fe6d6d26934ff7506e494f3e315d547b6e3cd5ec26",
+    "latent_stats.pt": "047cddab7ae613a43f7147ef0a7dead409f5a3875c2e40ab413fe2e4107d76e0",
+    "llm_config.json": "5c109ba14558f0076296c783ac039a822db949ab91cd9ce01e80ff0fdf60f44b",
+    "merges.txt": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
+    "model.safetensors": "06d30e41ae1d17067560576d6d87e72b09c2a96784fb61971bd79be53d58761a",
+    "speaker_encoder.safetensors": "1cf3861c9dee79e4db34bd0b8a4155e68bed27a7c6274e168bb6ee4fed191c85",
+    "special_tokens_map.json": "0dc3c8e414c45ce1556ef69cbd7aae42b51b9fe2eb30332b009fec330e626cfd",
+    "tokenizer.json": "c16521f66774c7a4774e5303b7c8ec5c99830c0be5aef6c6edde3ca2a5e05dd0",
+    "tokenizer_config.json": "5fec72f1ad92d8493770ebe6fbd8bf62645f0587bfa2b6e3e12d58c766b92096",
+    "vocab.json": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
+    "vocoder.safetensors": "c0e45c08f480df67ac4c354b465355fcc7e2f6c8765263b6dfeddd1f4671c93d",
+}
+
+DOTS_REQUIRED_ARTIFACT_FILES: tuple[str, ...] = (
+    "config.json",
+    "latent_stats.pt",
+    "llm_config.json",
+    "model.safetensors",
+    "vocoder.safetensors",
+    "speaker_encoder.safetensors",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "vocab.json",
+    "merges.txt",
+)
+
+DOTS_EXPECTED_CONFIG: dict[str, Any] = {
+    "model_type": "dots_tts",
+    "latent_dim": 128,
+    "patch_size": 4,
+    "vocoder": {
+        "type": "audio_vae",
+        "sample_rate": 48_000,
+        "upsample_rates": [10, 6, 4, 2, 2, 2],
+        "latent_dim": 128,
+        "causal": True,
+    },
+    "sampling": {
+        "solver": "scm",
+        "ode_method": "euler",
+        "num_steps": 2,
+        "guidance_scale": 0.0,
+    },
+    "streaming": {
+        "interleave_mode": "buffered_ratio",
+        "initial_lookahead": 3,
+        "warmup_ta": 0,
+        "ta_per_tta": 1,
+    },
+}
+
+DOTS_HOP_SIZE: int = 10 * 6 * 4 * 2 * 2 * 2  # 1,920 samples (40 ms at 48 kHz)
+DOTS_PATCH_LATENT_FRAMES: int = 4
+DOTS_NOMINAL_PATCH_SAMPLES: int = DOTS_HOP_SIZE * DOTS_PATCH_LATENT_FRAMES  # 7,680 (160 ms)
+DOTS_DEFAULT_VOCODER_LOOKAHEAD_FRAMES: int = 2  # 3,840 samples (80 ms tail)
+
+
+# ---------------------------------------------------------------------------
+# Interleave quota schedule (mirrors runtime_double_streaming.py:72-94)
+# ---------------------------------------------------------------------------
+
+
+def interleave_text_quota(
+    audio_index: int,
+    *,
+    interleave_mode: str = "buffered_ratio",
+    initial_lookahead: int = 3,
+    ta_per_tta: int = 1,
+    warmup_ta: int = 0,
+) -> int:
+    """Return the TTS token quota required before decoding patch `audio_index`."""
+    if interleave_mode == "one_to_one":
+        return 1
+    if interleave_mode != "buffered_ratio":
+        raise ValueError(f"Unsupported interleave_mode={interleave_mode!r}.")
+    if initial_lookahead <= 0:
+        raise ValueError("initial_lookahead must be positive.")
+    if ta_per_tta <= 0:
+        raise ValueError("ta_per_tta must be positive.")
+    if warmup_ta < 0:
+        raise ValueError("warmup_ta must be non-negative.")
+
+    idx = int(audio_index)
+    if idx < 0:
+        raise ValueError(f"audio_index must be non-negative, got {idx}.")
+    if idx == 0:
+        return int(initial_lookahead)
+    steady_index = idx - 1
+    if steady_index < warmup_ta:
+        return 1
+    return 2 if (steady_index - warmup_ta) % (ta_per_tta + 1) == ta_per_tta else 1
+
+
+def cumulative_tokens_for_patches(
+    patch_count: int,
+    *,
+    interleave_mode: str = "buffered_ratio",
+    initial_lookahead: int = 3,
+    ta_per_tta: int = 1,
+    warmup_ta: int = 0,
+) -> list[int]:
+    """Return cumulative TTS token thresholds that trigger patches 0..patch_count-1."""
+    totals: list[int] = []
+    running = 0
+    for patch_idx in range(int(patch_count)):
+        running += interleave_text_quota(
+            patch_idx,
+            interleave_mode=interleave_mode,
+            initial_lookahead=initial_lookahead,
+            ta_per_tta=ta_per_tta,
+            warmup_ta=warmup_ta,
+        )
+        totals.append(running)
+    return totals
+
+
+def expected_decoded_patches_for_tokens(
+    token_count: int,
+    *,
+    interleave_mode: str = "buffered_ratio",
+    initial_lookahead: int = 3,
+    ta_per_tta: int = 1,
+    warmup_ta: int = 0,
+) -> int:
+    """Return how many audio patches will have decoded after pushing `token_count` TTS tokens."""
+    remaining = int(token_count)
+    decoded = 0
+    while True:
+        quota = interleave_text_quota(
+            decoded,
+            interleave_mode=interleave_mode,
+            initial_lookahead=initial_lookahead,
+            ta_per_tta=ta_per_tta,
+            warmup_ta=warmup_ta,
+        )
+        if remaining < quota:
+            break
+        remaining -= quota
+        decoded += 1
+    return decoded
+
+
+# ---------------------------------------------------------------------------
+# Artifact safety & provenance verification (zero untrusted pickle execution)
+# ---------------------------------------------------------------------------
+
+_SAFE_PICKLE_GLOBALS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("torch._utils", "_rebuild_tensor_v2"),
+        ("torch", "FloatStorage"),
+        ("torch", "DoubleStorage"),
+        ("torch", "HalfStorage"),
+        ("torch", "BFloat16Storage"),
+        ("collections", "OrderedDict"),
+    }
+)
+
+_FORBIDDEN_PICKLE_OPCODES: frozenset[str] = frozenset(
+    {
+        "INST",
+        "OBJ",
+        "NEWOBJ",
+        "NEWOBJ_EX",
+        "EXT1",
+        "EXT2",
+        "EXT4",
+        "PERSID",
+    }
+)
+
+
+class UnsafeArtifactError(RuntimeError):
+    """Raised when an artifact fails provenance, contract, or pickle safety checks."""
+
+
+def compute_file_sha256(path: Path) -> str:
+    """Compute SHA-256 hex digest of a file using streaming reads."""
+    hasher = hashlib.sha256()
+    with path.open("rb") as fp:
+        for chunk in iter(lambda: fp.read(1024 * 1024), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def inspect_latent_stats_pickle_safe(path: Path) -> dict[str, Any]:
+    """Statically audit a PyTorch zip archive's pickle stream WITHOUT executing it.
+
+    Rejects non-zip pickle files, dangerous opcodes, and any GLOBAL/STACK_GLOBAL
+    outside the strict tensor-storage allowlist.
+    """
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"latent_stats artifact not found: {path}")
+    if not zipfile.is_zipfile(path):
+        raise UnsafeArtifactError(
+            f"Refusing non-zip legacy pickle file for latent_stats: {path}"
+        )
+
+    observed_globals: list[tuple[str, str]] = []
+    with zipfile.ZipFile(path, "r") as zf:
+        members = zf.namelist()
+        pkl_members = [m for m in members if m.endswith(".pkl")]
+        if not pkl_members:
+            raise UnsafeArtifactError(f"No .pkl entry inside PyTorch archive: {path}")
+
+        for member in pkl_members:
+            raw = zf.read(member)
+            string_stack: list[str] = []
+            for op, arg, _pos in pickletools.genops(raw):
+                name = op.name
+                if name in _FORBIDDEN_PICKLE_OPCODES:
+                    raise UnsafeArtifactError(
+                        f"Forbidden pickle opcode {name!r} in {path}:{member}"
+                    )
+                if name in ("SHORT_BINUNICODE", "BINUNICODE", "UNICODE", "SHORT_BINSTRING", "BINSTRING", "STRING"):
+                    if isinstance(arg, str):
+                        string_stack.append(arg)
+                elif name == "GLOBAL":
+                    if not isinstance(arg, str) or " " not in arg:
+                        raise UnsafeArtifactError(
+                            f"Malformed GLOBAL opcode arg={arg!r} in {path}:{member}"
+                        )
+                    mod, attr = arg.split(" ", 1)
+                    pair = (mod, attr)
+                    if pair not in _SAFE_PICKLE_GLOBALS:
+                        raise UnsafeArtifactError(
+                            f"Disallowed pickle global {pair!r} in {path}:{member}"
+                        )
+                    observed_globals.append(pair)
+                elif name == "STACK_GLOBAL":
+                    if len(string_stack) < 2:
+                        raise UnsafeArtifactError(
+                            f"Unresolvable STACK_GLOBAL in {path}:{member}"
+                        )
+                    attr = string_stack.pop()
+                    mod = string_stack.pop()
+                    pair = (mod, attr)
+                    if pair not in _SAFE_PICKLE_GLOBALS:
+                        raise UnsafeArtifactError(
+                            f"Disallowed pickle STACK_GLOBAL {pair!r} in {path}:{member}"
+                        )
+                    observed_globals.append(pair)
+
+    return {
+        "path": str(path),
+        "sha256": compute_file_sha256(path),
+        "zip_members": members,
+        "observed_globals": [f"{m}.{a}" for m, a in observed_globals],
+    }
+
+
+def load_latent_stats_safe(
+    path: Path,
+    *,
+    expected_latent_dim: int = 128,
+) -> dict[str, Any]:
+    """Audit and safely load latent_stats.pt with weights_only=True and shape/finiteness checks."""
+    audit = inspect_latent_stats_pickle_safe(path)
+    import torch
+
+    payload = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(payload, dict):
+        raise UnsafeArtifactError(
+            f"latent_stats payload must be a dict, got {type(payload).__name__}."
+        )
+    keys = set(payload.keys())
+    if keys != {"mean", "var"}:
+        raise UnsafeArtifactError(
+            f"latent_stats keys must be exactly {{'mean', 'var'}}, got {sorted(keys)}."
+        )
+    for key in ("mean", "var"):
+        tensor = payload[key]
+        if not isinstance(tensor, torch.Tensor):
+            raise UnsafeArtifactError(
+                f"latent_stats[{key!r}] must be a torch.Tensor, got {type(tensor).__name__}."
+            )
+        if tuple(tensor.shape) != (int(expected_latent_dim),):
+            raise UnsafeArtifactError(
+                f"latent_stats[{key!r}] expected shape ({expected_latent_dim},), got {tuple(tensor.shape)}."
+            )
+        if not tensor.is_floating_point():
+            raise UnsafeArtifactError(
+                f"latent_stats[{key!r}] must be floating-point, got {tensor.dtype}."
+            )
+        if not bool(torch.isfinite(tensor).all().item()):
+            raise UnsafeArtifactError(f"latent_stats[{key!r}] contains non-finite values.")
+    if not bool((payload["var"] > 0).all().item()):
+        raise UnsafeArtifactError("latent_stats['var'] must be strictly positive.")
+
+    return {
+        "mean": payload["mean"],
+        "var": payload["var"],
+        "audit": audit,
+    }
+
+
+def inspect_safetensors_header(path: Path) -> dict[str, Any]:
+    """Read and validate a safetensors header without deserializing weights."""
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Safetensors file not found: {path}")
+    file_size = path.stat().st_size
+    if file_size < 16:
+        raise UnsafeArtifactError(f"Safetensors file too small: {path} ({file_size} bytes)")
+    with path.open("rb") as fp:
+        raw_len = fp.read(8)
+        header_len = struct.unpack("<Q", raw_len)[0]
+        if header_len == 0 or header_len > 64 * 1024 * 1024 or header_len + 8 > file_size:
+            raise UnsafeArtifactError(
+                f"Invalid safetensors header length {header_len} for {path} ({file_size} bytes)."
+            )
+        header_bytes = fp.read(header_len)
+    header = json.loads(header_bytes.decode("utf-8"))
+    if not isinstance(header, dict):
+        raise UnsafeArtifactError(f"Safetensors header must be JSON object in {path}.")
+
+    tensor_count = 0
+    param_count = 0
+    dtypes: dict[str, int] = {}
+    for name, info in header.items():
+        if name == "__metadata__":
+            continue
+        if not isinstance(info, dict) or "shape" not in info or "dtype" not in info:
+            raise UnsafeArtifactError(f"Malformed tensor entry {name!r} in {path}.")
+        tensor_count += 1
+        numel = 1
+        for dim in info["shape"]:
+            numel *= int(dim)
+        param_count += numel
+        dt = str(info["dtype"])
+        dtypes[dt] = dtypes.get(dt, 0) + 1
+
+    return {
+        "path": str(path),
+        "file_size_bytes": file_size,
+        "tensor_count": tensor_count,
+        "parameter_count": param_count,
+        "dtypes": dtypes,
+    }
+
+
+@dataclass
+class ArtifactVerificationReport:
+    """Structured provenance and safety report for a dots STTS artifact directory."""
+
+    model_dir: str
+    model_repo: str
+    model_revision: str
+    ok: bool
+    missing_files: list[str] = field(default_factory=list)
+    hash_mismatches: dict[str, dict[str, str]] = field(default_factory=dict)
+    config_errors: list[str] = field(default_factory=list)
+    safety_errors: list[str] = field(default_factory=list)
+    verified_digests: dict[str, str] = field(default_factory=dict)
+    safetensors_summary: dict[str, dict[str, Any]] = field(default_factory=dict)
+    latent_stats_audit: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _validate_dots_config(config_data: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    if config_data.get("model_type") != DOTS_EXPECTED_CONFIG["model_type"]:
+        errors.append(
+            f"model_type mismatch: expected {DOTS_EXPECTED_CONFIG['model_type']!r}, got {config_data.get('model_type')!r}"
+        )
+    for key in ("latent_dim", "patch_size"):
+        if config_data.get(key) != DOTS_EXPECTED_CONFIG[key]:
+            errors.append(
+                f"{key} mismatch: expected {DOTS_EXPECTED_CONFIG[key]!r}, got {config_data.get(key)!r}"
+            )
+    for section in ("vocoder", "sampling", "streaming"):
+        actual = config_data.get(section)
+        if not isinstance(actual, dict):
+            errors.append(f"Missing config section {section!r}.")
+            continue
+        for key, expected_val in DOTS_EXPECTED_CONFIG[section].items():
+            if actual.get(key) != expected_val:
+                errors.append(
+                    f"{section}.{key} mismatch: expected {expected_val!r}, got {actual.get(key)!r}"
+                )
+    return errors
+
+
+def verify_dots_artifact_dir(
+    model_dir: Path | str,
+    *,
+    verify_hashes: bool = True,
+    expected_sha256: dict[str, str] | None = None,
+    validate_tensors_with_torch: bool = False,
+) -> ArtifactVerificationReport:
+    """Verify file presence, SHA-256 digests, config contract, safetensors headers, and pickle safety."""
+    root = Path(model_dir).expanduser().resolve()
+    sha_map = DOTS_SHA256SUMS if expected_sha256 is None else expected_sha256
+    report = ArtifactVerificationReport(
+        model_dir=str(root),
+        model_repo=DOTS_MODEL_REPO,
+        model_revision=DOTS_MODEL_REVISION,
+        ok=False,
+    )
+
+    if not root.is_dir():
+        report.missing_files = list(DOTS_REQUIRED_ARTIFACT_FILES)
+        return report
+
+    for fname in DOTS_REQUIRED_ARTIFACT_FILES:
+        if not (root / fname).is_file():
+            report.missing_files.append(fname)
+
+    config_path = root / "config.json"
+    if config_path.is_file():
+        try:
+            config_data = json.loads(config_path.read_text(encoding="utf-8"))
+            report.config_errors.extend(_validate_dots_config(config_data))
+        except Exception as exc:
+            report.config_errors.append(f"Failed to parse config.json: {exc}")
+
+    latent_path = root / "latent_stats.pt"
+    if latent_path.is_file():
+        try:
+            if validate_tensors_with_torch:
+                loaded = load_latent_stats_safe(
+                    latent_path,
+                    expected_latent_dim=int(DOTS_EXPECTED_CONFIG["latent_dim"]),
+                )
+                report.latent_stats_audit = loaded["audit"]
+            else:
+                report.latent_stats_audit = inspect_latent_stats_pickle_safe(latent_path)
+        except Exception as exc:
+            report.safety_errors.append(f"latent_stats.pt safety failure: {exc}")
+
+    for st_name in (
+        "model.safetensors",
+        "vocoder.safetensors",
+        "speaker_encoder.safetensors",
+    ):
+        st_path = root / st_name
+        if st_path.is_file():
+            try:
+                report.safetensors_summary[st_name] = inspect_safetensors_header(st_path)
+            except Exception as exc:
+                report.safety_errors.append(f"{st_name} header invalid: {exc}")
+
+    if verify_hashes:
+        # Also honor SHA256SUMS file in directory if expected_sha256 was not overridden,
+        # while verifying against our pinned manifest.
+        for fname in DOTS_REQUIRED_ARTIFACT_FILES:
+            fpath = root / fname
+            if not fpath.is_file():
+                continue
+            actual = compute_file_sha256(fpath)
+            report.verified_digests[fname] = actual
+            expected = sha_map.get(fname)
+            if expected and actual != expected:
+                report.hash_mismatches[fname] = {
+                    "expected": expected,
+                    "actual": actual,
+                }
+
+    report.ok = (
+        not report.missing_files
+        and not report.hash_mismatches
+        and not report.config_errors
+        and not report.safety_errors
+    )
+    return report
+
+
+@contextlib.contextmanager
+def _enforce_weights_only_torch_load(allowed_path: Path) -> Iterator[None]:
+    """Prevent upstream dots_tts IOHelper from ever invoking torch.load(..., weights_only=False)."""
+    import torch
+
+    allowed_resolved = allowed_path.expanduser().resolve()
+    original_load = torch.load
+
+    def _safe_torch_load(f: Any, *args: Any, **kwargs: Any) -> Any:
+        if not isinstance(f, (str, Path)):
+            raise UnsafeArtifactError(
+                f"Blocked torch.load on non-path object {type(f).__name__} during dots load."
+            )
+        target = Path(f).expanduser().resolve()
+        if target != allowed_resolved:
+            raise UnsafeArtifactError(
+                f"Blocked unexpected torch.load target {target}; only verified {allowed_resolved} is permitted."
+            )
+        inspect_latent_stats_pickle_safe(target)
+        kwargs["weights_only"] = True
+        kwargs.setdefault("map_location", "cpu")
+        return original_load(target, *args, **kwargs)
+
+    torch.load = _safe_torch_load  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        torch.load = original_load  # type: ignore[assignment]
+
+
+# ---------------------------------------------------------------------------
+# Resource sampling (GPU VRAM + CPU RSS, candid about sampling method)
+# ---------------------------------------------------------------------------
+
+
+_NVML_STATE: dict[str, Any] = {"initialized": False, "available": False, "handle": None}
+
+
+def _get_nvml_handle() -> Any | None:
+    if not _NVML_STATE["initialized"]:
+        _NVML_STATE["initialized"] = True
+        try:
+            import pynvml
+
+            pynvml.nvmlInit()
+            _NVML_STATE["handle"] = pynvml.nvmlDeviceGetHandleByIndex(0)
+            _NVML_STATE["available"] = True
+        except Exception:
+            _NVML_STATE["available"] = False
+            _NVML_STATE["handle"] = None
+    return _NVML_STATE["handle"] if _NVML_STATE["available"] else None
+
+
+def sample_system_resources(*, include_gpu: bool = True, fast_only: bool = False) -> dict[str, Any]:
+    """Capture CPU RSS and GPU allocator/NVML memory usage with minimal hot-path overhead."""
+    import os
+
+    snapshot: dict[str, Any] = {
+        "pid": os.getpid(),
+        "monotonic_ns": monotonic_ns(),
+        "cpu_rss_mib": None,
+        "gpu_available": False,
+        "gpu_torch_allocated_mib": None,
+        "gpu_torch_reserved_mib": None,
+        "gpu_torch_max_allocated_mib": None,
+        "gpu_torch_max_reserved_mib": None,
+        "gpu_nvml_device_used_mib": None,
+        "gpu_nvml_device_total_mib": None,
+        "gpu_nvml_process_mib": None,
+        "gpu_telemetry_source": "cpu_only" if not include_gpu else "none",
+    }
+
+    try:
+        import psutil
+
+        snapshot["cpu_rss_mib"] = round(
+            psutil.Process(os.getpid()).memory_info().rss / (1024.0 * 1024.0), 3
+        )
+    except Exception:
+        pass
+
+    if not include_gpu:
+        return snapshot
+
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            snapshot["gpu_available"] = True
+            dev = torch.cuda.current_device()
+            snapshot["gpu_torch_allocated_mib"] = round(
+                torch.cuda.memory_allocated(dev) / (1024.0 * 1024.0), 3
+            )
+            snapshot["gpu_torch_reserved_mib"] = round(
+                torch.cuda.memory_reserved(dev) / (1024.0 * 1024.0), 3
+            )
+            snapshot["gpu_torch_max_allocated_mib"] = round(
+                torch.cuda.max_memory_allocated(dev) / (1024.0 * 1024.0), 3
+            )
+            snapshot["gpu_torch_max_reserved_mib"] = round(
+                torch.cuda.max_memory_reserved(dev) / (1024.0 * 1024.0), 3
+            )
+            snapshot["gpu_telemetry_source"] = "torch.cuda"
+    except Exception:
+        pass
+
+    if fast_only:
+        return snapshot
+
+    handle = _get_nvml_handle()
+    if handle is not None:
+        try:
+            import pynvml
+
+            mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
+            snapshot["gpu_nvml_device_used_mib"] = round(
+                mem.used / (1024.0 * 1024.0), 3
+            )
+            snapshot["gpu_nvml_device_total_mib"] = round(
+                mem.total / (1024.0 * 1024.0), 3
+            )
+            procs = pynvml.nvmlDeviceGetComputeRunningProcesses(handle)
+            for proc in procs:
+                if int(proc.pid) == os.getpid() and proc.usedGpuMemory is not None:
+                    snapshot["gpu_nvml_process_mib"] = round(
+                        proc.usedGpuMemory / (1024.0 * 1024.0), 3
+                    )
+                    break
+            snapshot["gpu_telemetry_source"] = "pynvml+torch.cuda"
+        except Exception:
+            pass
+    elif snapshot["gpu_available"]:
+        try:
+            out = subprocess.check_output(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=memory.used,memory.total",
+                    "--format=csv,noheader,nounits",
+                ],
+                text=True,
+                timeout=2.0,
+            ).strip()
+            first_line = out.splitlines()[0]
+            used_s, total_s = [part.strip() for part in first_line.split(",")[:2]]
+            snapshot["gpu_nvml_device_used_mib"] = float(used_s)
+            snapshot["gpu_nvml_device_total_mib"] = float(total_s)
+            snapshot["gpu_telemetry_source"] = "nvidia-smi+torch.cuda"
+        except Exception:
+            pass
+
+    return snapshot
+
+
+# ---------------------------------------------------------------------------
+# Backend protocols & Native dots.tts wrapper
+# ---------------------------------------------------------------------------
+
+
+class DotsNativeSessionProtocol(Protocol):
+    """Protocol satisfied by upstream DoubleStreamingSession and offline fixture sessions."""
+
+    template_name: str
+    interleave_mode: str
+    initial_lookahead: int
+    ta_per_tta: int
+    warmup_ta: int
+
+    @property
+    def is_finished(self) -> bool:
+        ...
+
+    def push_text_token(self, text_token: int) -> Any | None:
+        ...
+
+    def finish_text(self) -> Iterator[Any]:
+        ...
+
+
+class DotsBackendProtocol(Protocol):
+    """Protocol for either the real native dots STTS runtime or an offline test fixture."""
+
+    backend_name: str
+    trace_kind: TraceKind
+    sample_rate: int
+    model_repo: str
+    model_revision: str
+    code_revision: str
+    tokenizer: TokenizerProtocol
+
+    def start_session(
+        self,
+        *,
+        prompt_audio_path: str | None = None,
+        prompt_text: str | None = None,
+        template_name: str = "tts_interleave",
+        speaker_scale: float = 1.5,
+        eos_threshold: float = 0.8,
+        initial_silence_audio_tokens: int | None = None,
+    ) -> DotsNativeSessionProtocol:
+        ...
+
+    def abort_session(self, session: DotsNativeSessionProtocol) -> dict[str, Any]:
+        ...
+
+    def sample_resources(self) -> dict[str, Any]:
+        ...
+
+
+def _normalize_pcm_output(raw_chunk: Any) -> list[np.ndarray]:
+    """Normalize any tensor/ndarray/sequence return from push_text_token or finish_text into 1D float32 arrays."""
+    if raw_chunk is None:
+        return []
+    if isinstance(raw_chunk, (list, tuple)):
+        arrays: list[np.ndarray] = []
+        for item in raw_chunk:
+            arrays.extend(_normalize_pcm_output(item))
+        return arrays
+
+    # Handle torch.Tensor without requiring torch at module import time.
+    if hasattr(raw_chunk, "detach") and hasattr(raw_chunk, "cpu"):
+        arr = raw_chunk.detach().float().cpu().numpy()
+    else:
+        arr = np.asarray(raw_chunk, dtype=np.float32)
+
+    if arr.size == 0:
+        return []
+    if arr.ndim == 3:
+        # [batch, channels, samples] -> take batch 0, mono downmix if multi-channel.
+        arr = arr[0]
+    if arr.ndim == 2:
+        arr = arr.mean(axis=0) if arr.shape[0] > 1 else arr[0]
+    arr = np.ascontiguousarray(arr.reshape(-1), dtype=np.float32)
+    return [arr] if len(arr) > 0 else []
+
+
+class DotsNativeBackend:
+    """Real native incremental adapter wrapping pinned DotsTtsRuntimeDoubleStreaming."""
+
+    def __init__(
+        self,
+        model_dir: Path | str,
+        *,
+        dots_src_dir: Path | str | None = None,
+        precision: str = "bfloat16",
+        optimize: bool = False,
+        max_generate_length: int = 500,
+        max_sequence_length: int = 2048,
+        warmup_on_optimize: bool = False,
+        verify_hashes: bool = True,
+        seed: int = 42,
+    ) -> None:
+        self.model_dir = Path(model_dir).expanduser().resolve()
+        self.dots_src_dir = (
+            Path(dots_src_dir).expanduser().resolve()
+            if dots_src_dir is not None
+            else DOTS_DEFAULT_LOCAL_SOURCE.resolve()
+        )
+        self.precision = precision
+        self.optimize = bool(optimize)
+        self.max_generate_length = int(max_generate_length)
+        self.max_sequence_length = int(max_sequence_length)
+        self.seed = int(seed)
+
+        self.backend_name = "dots_native_double_streaming"
+        self.trace_kind: TraceKind = "measured_model"
+        self.model_repo = DOTS_MODEL_REPO
+        self.model_revision = DOTS_MODEL_REVISION
+        self.code_revision = DOTS_SOURCE_COMMIT
+
+        self.verification = verify_dots_artifact_dir(
+            self.model_dir,
+            verify_hashes=verify_hashes,
+            validate_tensors_with_torch=True,
+        )
+        if not self.verification.ok:
+            raise UnsafeArtifactError(
+                "Dots artifact verification failed: "
+                + json.dumps(self.verification.to_dict(), sort_keys=True)
+            )
+
+        if self.dots_src_dir.is_dir():
+            src_str = str(self.dots_src_dir)
+            if src_str not in sys.path:
+                sys.path.insert(0, src_str)
+
+        import torch
+        from dots_tts.runtime_double_streaming import DotsTtsRuntimeDoubleStreaming
+        from dots_tts.utils.util import seed_everything
+
+        seed_everything(self.seed)
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+
+        load_start_ns = monotonic_ns()
+        with _enforce_weights_only_torch_load(self.model_dir / "latent_stats.pt"):
+            self._runtime = DotsTtsRuntimeDoubleStreaming.from_pretrained(
+                str(self.model_dir),
+                precision=self.precision,
+                optimize=self.optimize,
+                max_generate_length=self.max_generate_length,
+                max_sequence_length=self.max_sequence_length,
+                warmup_on_optimize=warmup_on_optimize,
+            )
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        self.load_elapsed_ms = (monotonic_ns() - load_start_ns) / 1e6
+
+        self.sample_rate: int = int(self._runtime.sample_rate)
+        self.tokenizer: TokenizerProtocol = self._runtime.model.tokenizer
+
+    @property
+    def runtime(self) -> Any:
+        return self._runtime
+
+    @property
+    def device(self) -> str:
+        return str(self._runtime.device)
+
+    def start_session(
+        self,
+        *,
+        prompt_audio_path: str | None = None,
+        prompt_text: str | None = None,
+        template_name: str = "tts_interleave",
+        speaker_scale: float = 1.5,
+        eos_threshold: float = 0.8,
+        initial_silence_audio_tokens: int | None = None,
+    ) -> DotsNativeSessionProtocol:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+        session = self._runtime.start_double_streaming(
+            prompt_audio_path=prompt_audio_path,
+            prompt_text=prompt_text,
+            template_name=template_name,
+            speaker_scale=speaker_scale,
+            eos_threshold=eos_threshold,
+            initial_silence_audio_tokens=initial_silence_audio_tokens,
+        )
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        return session
+
+    def abort_session(self, session: DotsNativeSessionProtocol) -> dict[str, Any]:
+        """Destroy contaminated session state WITHOUT calling finish_text() and reset shared caches."""
+        import torch
+
+        t0 = monotonic_ns()
+        # Prevent any further calls on the cancelled session object.
+        if hasattr(session, "_closed"):
+            setattr(session, "_closed", True)
+        if hasattr(session, "_text_finished"):
+            setattr(session, "_text_finished", True)
+        if hasattr(session, "_text_token_buffer"):
+            getattr(session, "_text_token_buffer").clear()
+        if hasattr(session, "_pending_token_ids"):
+            getattr(session, "_pending_token_ids").clear()
+
+        # Drop per-session GPU tensors and vocoder streaming state.
+        state = getattr(session, "_state", None)
+        if state is not None:
+            llm_state = getattr(state, "llm_state", None)
+            if llm_state is not None:
+                cache = getattr(llm_state, "cache", None)
+                if cache is not None and hasattr(cache, "reset"):
+                    try:
+                        cache.reset()
+                    except Exception:
+                        pass
+                if hasattr(llm_state, "cache"):
+                    llm_state.cache = None
+            setattr(session, "_state", None)
+
+        if hasattr(session, "_vocoder_state"):
+            setattr(session, "_vocoder_state", None)
+        if hasattr(session, "_g_cond"):
+            setattr(session, "_g_cond", None)
+
+        # Zero shared static workspaces on runtime.model so cancelled utterance latents cannot leak.
+        workspaces_reset = 0
+        model = getattr(self._runtime, "model", None)
+        if model is not None:
+            static_ws = getattr(model, "_static_generate_workspaces", None)
+            if isinstance(static_ws, dict):
+                for entry in static_ws.values():
+                    for key in ("fm_sequence", "fm_cfg_sequence"):
+                        tensor = entry.get(key)
+                        if tensor is not None:
+                            tensor.zero_()
+                            workspaces_reset += 1
+            llm_inf = getattr(model, "_llm_inference", None)
+            if llm_inf is not None:
+                llm_ws = getattr(llm_inf, "_static_workspaces", None)
+                if isinstance(llm_ws, dict):
+                    for entry in llm_ws.values():
+                        cache = entry.get("cache")
+                        if cache is not None and hasattr(cache, "reset"):
+                            try:
+                                cache.reset()
+                                workspaces_reset += 1
+                            except Exception:
+                                pass
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        elapsed_ms = (monotonic_ns() - t0) / 1e6
+        return {
+            "drained_finish_text": False,
+            "workspaces_reset": workspaces_reset,
+            "abort_teardown_ms": round(elapsed_ms, 3),
+        }
+
+    def release_completed_session(self, session: DotsNativeSessionProtocol) -> None:
+        """Drop per-utterance KV cache and vocoder tensors after normal finish_text() EOF."""
+        state = getattr(session, "_state", None)
+        if state is not None:
+            llm_state = getattr(state, "llm_state", None)
+            if llm_state is not None and hasattr(llm_state, "cache"):
+                cache = getattr(llm_state, "cache", None)
+                if cache is not None and hasattr(cache, "reset"):
+                    try:
+                        cache.reset()
+                    except Exception:
+                        pass
+                llm_state.cache = None
+            setattr(session, "_state", None)
+        if hasattr(session, "_vocoder_state"):
+            setattr(session, "_vocoder_state", None)
+        if hasattr(session, "_g_cond"):
+            setattr(session, "_g_cond", None)
+
+    def sample_resources(self, *, fast_only: bool = False) -> dict[str, Any]:
+        return sample_system_resources(include_gpu=True, fast_only=fast_only)
+
+
+# ---------------------------------------------------------------------------
+# Deterministic offline fixture backend (ALWAYS trace_kind="synthetic_fixture")
+# ---------------------------------------------------------------------------
+
+
+class SimpleFixtureTokenizer:
+    """Deterministic BPE-like offline tokenizer with leading-space word tokens for CPU tests."""
+
+    def __init__(self) -> None:
+        self._vocab: dict[str, int] = {}
+        self._next_id: int = 100
+
+    def _split_pieces(self, text: str) -> list[str]:
+        import re
+
+        # Mirrors Qwen2/GPT2 BPE property: leading spaces attach to the following token!
+        return re.findall(r" ?[A-Za-z]+| ?\d+| ?[^\sA-Za-z\d]|\s+", text)
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        del add_special_tokens
+        if not text:
+            return []
+        ids: list[int] = []
+        for piece in self._split_pieces(text):
+            tid = self._vocab.get(piece)
+            if tid is None:
+                # Stable deterministic ID derived from UTF-8 bytes so IDs never depend on call order.
+                h = hashlib.blake2b(piece.encode("utf-8"), digest_size=4).digest()
+                tid = 1000 + (int.from_bytes(h, "little") % 100_000)
+                self._vocab[piece] = tid
+            ids.append(tid)
+        return ids
+
+
+class DotsFixtureSession:
+    """Offline synthetic session faithfully modeling dots STTS quota, lookahead, silence, and tail."""
+
+    def __init__(
+        self,
+        *,
+        sample_rate: int = 48_000,
+        template_name: str = "tts_interleave",
+        prompt_audio_path: str | None = None,
+        prompt_text: str | None = None,
+        interleave_mode: str = "buffered_ratio",
+        initial_lookahead: int = 3,
+        ta_per_tta: int = 1,
+        warmup_ta: int = 0,
+        patch_latent_frames: int = DOTS_PATCH_LATENT_FRAMES,
+        vocoder_lookahead_frames: int = DOTS_DEFAULT_VOCODER_LOOKAHEAD_FRAMES,
+        initial_silence_audio_tokens: int | None = None,
+        tail_extra_patches: int = 1,
+        base_freq_hz: float = 220.0,
+        speech_amplitude: float = 0.25,
+        silence_noise_amplitude: float = 1e-4,
+        step_sleep_s: float = 0.0,
+        utterance_tag: int = 1,
+    ) -> None:
+        if template_name == "tts_interleave" and prompt_audio_path and prompt_text:
+            template_name = "tts_interleave_pair"
+        self.template_name = template_name
+        self.interleave_mode = interleave_mode
+        self.initial_lookahead = int(initial_lookahead)
+        self.ta_per_tta = int(ta_per_tta)
+        self.warmup_ta = int(warmup_ta)
+        self.sample_rate = int(sample_rate)
+        self.hop_size = max(1, int(round(self.sample_rate * 0.04)))  # 40 ms per latent frame
+        self.patch_latent_frames = int(patch_latent_frames)
+        self.vocoder_lookahead_frames = int(vocoder_lookahead_frames)
+        self.tail_extra_patches = max(0, int(tail_extra_patches))
+        self.base_freq_hz = float(base_freq_hz) + (utterance_tag - 1) * 70.0
+        self.speech_amplitude = float(speech_amplitude)
+        self.silence_noise_amplitude = float(silence_noise_amplitude)
+        self.step_sleep_s = float(step_sleep_s)
+        self.utterance_tag = int(utterance_tag)
+
+        if initial_silence_audio_tokens is None:
+            initial_silence_audio_tokens = 0 if self.template_name == "tts_interleave_pair" else 1
+        self._initial_silence_audio_tokens = max(0, int(initial_silence_audio_tokens))
+
+        self._text_buffer: list[int] = []
+        self._decoded_patch_count: int = 0
+        self._total_latent_frames: int = 0
+        self._emitted_latent_frames: int = 0
+        self._latent_audio_buffer: list[np.ndarray] = []
+        self._sample_cursor: int = 0
+        self._text_finished: bool = False
+        self._closed: bool = False
+        self.finish_text_calls: int = 0
+        self.aborted: bool = False
+        self.pushed_tokens: list[int] = []
+
+    @property
+    def is_finished(self) -> bool:
+        return self._closed
+
+    @property
+    def decoded_patch_count(self) -> int:
+        return self._decoded_patch_count
+
+    def _synthesize_patch_frames(self, patch_index: int) -> list[np.ndarray]:
+        frames: list[np.ndarray] = []
+        is_silence = patch_index < self._initial_silence_audio_tokens
+        for _ in range(self.patch_latent_frames):
+            t = (np.arange(self.hop_size, dtype=np.float64) + self._sample_cursor) / float(
+                self.sample_rate
+            )
+            self._sample_cursor += self.hop_size
+            if is_silence:
+                frame = (
+                    self.silence_noise_amplitude * np.sin(2.0 * math.pi * 60.0 * t)
+                ).astype(np.float32)
+            else:
+                freq = self.base_freq_hz + 15.0 * (patch_index % 5)
+                frame = (
+                    self.speech_amplitude
+                    * (
+                        0.7 * np.sin(2.0 * math.pi * freq * t)
+                        + 0.3 * np.sin(2.0 * math.pi * (2.0 * freq) * t)
+                    )
+                ).astype(np.float32)
+            frames.append(frame)
+        return frames
+
+    def _decode_one_patch(self) -> np.ndarray | None:
+        if self.step_sleep_s > 0:
+            time.sleep(self.step_sleep_s)
+        patch_frames = self._synthesize_patch_frames(self._decoded_patch_count)
+        self._decoded_patch_count += 1
+        self._latent_audio_buffer.extend(patch_frames)
+        self._total_latent_frames += len(patch_frames)
+
+        stable_end = max(0, self._total_latent_frames - self.vocoder_lookahead_frames)
+        if stable_end <= self._emitted_latent_frames:
+            return None
+        to_emit = self._latent_audio_buffer[self._emitted_latent_frames : stable_end]
+        self._emitted_latent_frames = stable_end
+        return np.concatenate(to_emit).astype(np.float32, copy=False)
+
+    def push_text_token(self, text_token: int) -> np.ndarray | None:
+        if self._closed:
+            raise RuntimeError("Fixture session is already closed.")
+        if self._text_finished:
+            raise RuntimeError("Cannot push text tokens after finish_text().")
+
+        tid = int(text_token)
+        self.pushed_tokens.append(tid)
+        self._text_buffer.append(tid)
+        quota = interleave_text_quota(
+            self._decoded_patch_count,
+            interleave_mode=self.interleave_mode,
+            initial_lookahead=self.initial_lookahead,
+            ta_per_tta=self.ta_per_tta,
+            warmup_ta=self.warmup_ta,
+        )
+        if len(self._text_buffer) < quota:
+            return None
+
+        del self._text_buffer[:quota]
+        return self._decode_one_patch()
+
+    def finish_text(self) -> Iterator[np.ndarray]:
+        if self._closed:
+            raise RuntimeError("Fixture session is already closed.")
+        self.finish_text_calls += 1
+        self._text_finished = True
+
+        # Ensure even a short reply (< initial_lookahead tokens) produces at least
+        # one speech patch beyond initial silence, plus configured tail patches.
+        min_patches_needed = self._initial_silence_audio_tokens + 1
+        pending_extra = self.tail_extra_patches + (1 if self._text_buffer else 0)
+        self._text_buffer.clear()
+        target_patches = max(
+            min_patches_needed,
+            self._decoded_patch_count + pending_extra,
+        )
+
+        while self._decoded_patch_count < target_patches:
+            if self._closed:
+                return
+            chunk = self._decode_one_patch()
+            if chunk is not None:
+                yield chunk
+
+        # Final vocoder flush emits the held-back lookahead frames.
+        if not self._closed and self._emitted_latent_frames < self._total_latent_frames:
+            tail_frames = self._latent_audio_buffer[
+                self._emitted_latent_frames : self._total_latent_frames
+            ]
+            self._emitted_latent_frames = self._total_latent_frames
+            self._closed = True
+            if tail_frames:
+                yield np.concatenate(tail_frames).astype(np.float32, copy=False)
+        else:
+            self._closed = True
+
+
+class DotsFixtureBackend:
+    """Offline synthetic backend for deterministic CPU tests and dry-run probe validation."""
+
+    def __init__(
+        self,
+        *,
+        sample_rate: int = 48_000,
+        vocoder_lookahead_frames: int = DOTS_DEFAULT_VOCODER_LOOKAHEAD_FRAMES,
+        tail_extra_patches: int = 1,
+        step_sleep_s: float = 0.0,
+        tokenizer: TokenizerProtocol | None = None,
+    ) -> None:
+        self.backend_name = "dots_synthetic_fixture"
+        self.trace_kind: TraceKind = "synthetic_fixture"
+        self.sample_rate = int(sample_rate)
+        self.model_repo = f"{DOTS_MODEL_REPO}#synthetic_fixture"
+        self.model_revision = DOTS_MODEL_REVISION
+        self.code_revision = DOTS_SOURCE_COMMIT
+        self.tokenizer: TokenizerProtocol = tokenizer or SimpleFixtureTokenizer()
+        self.vocoder_lookahead_frames = int(vocoder_lookahead_frames)
+        self.tail_extra_patches = int(tail_extra_patches)
+        self.step_sleep_s = float(step_sleep_s)
+        self._utterance_counter = 0
+        self.sessions_created: list[DotsFixtureSession] = []
+
+    def start_session(
+        self,
+        *,
+        prompt_audio_path: str | None = None,
+        prompt_text: str | None = None,
+        template_name: str = "tts_interleave",
+        speaker_scale: float = 1.5,
+        eos_threshold: float = 0.8,
+        initial_silence_audio_tokens: int | None = None,
+    ) -> DotsFixtureSession:
+        del speaker_scale, eos_threshold
+        self._utterance_counter += 1
+        session = DotsFixtureSession(
+            sample_rate=self.sample_rate,
+            template_name=template_name,
+            prompt_audio_path=prompt_audio_path,
+            prompt_text=prompt_text,
+            vocoder_lookahead_frames=self.vocoder_lookahead_frames,
+            initial_silence_audio_tokens=initial_silence_audio_tokens,
+            tail_extra_patches=self.tail_extra_patches,
+            step_sleep_s=self.step_sleep_s,
+            utterance_tag=self._utterance_counter,
+        )
+        self.sessions_created.append(session)
+        return session
+
+    def abort_session(self, session: DotsNativeSessionProtocol) -> dict[str, Any]:
+        t0 = monotonic_ns()
+        if isinstance(session, DotsFixtureSession):
+            session._closed = True
+            session._text_finished = True
+            session.aborted = True
+            session._text_buffer.clear()
+            session._latent_audio_buffer.clear()
+        return {
+            "drained_finish_text": False,
+            "workspaces_reset": 1,
+            "abort_teardown_ms": round((monotonic_ns() - t0) / 1e6, 3),
+        }
+
+    def sample_resources(self, *, fast_only: bool = False) -> dict[str, Any]:
+        del fast_only
+        return sample_system_resources(include_gpu=False, fast_only=True)
+
+
+# ---------------------------------------------------------------------------
+# Incremental utterance session with 48 kHz timeline, epoch fencing, cancel
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CancelReceipt:
+    """Evidence returned by cancelling an utterance without draining."""
+
+    session: str
+    turn: str
+    cancelled_epoch: int
+    new_active_epoch: int
+    reason: str
+    cancel_to_stop_ms: float
+    drained_finish_text: bool
+    emitted_samples_before_cancel_48k: int
+    abort_detail: dict[str, Any]
+
+
+@dataclass
+class UtteranceSummary:
+    """Complete measured summary of one incremental TTS utterance."""
+
+    run_id: str
+    session: str
+    turn: str
+    epoch: int
+    trace_kind: TraceKind
+    backend_name: str
+    cold_or_warm: str
+    outcome: str
+    template_name: str
+    initial_silence_audio_tokens: int
+    source_sample_rate: int
+    target_sample_rate: int
+    tokens_pushed: int
+    decoded_patches: int
+    empty_vocoder_returns: int
+    finish_text_calls: int
+    finish_chunks: int
+    total_source_samples: int
+    total_samples_48k: int
+    total_valid_samples_48k: int
+    tail_samples_48k: int
+    initial_silence_samples_48k: int
+    initial_silence_ms: float
+    first_useful_speech_sample_48k: int | None
+    useful_speech_samples_48k: int
+    useful_speech_ms: float
+    horizons_ms: dict[str, float | None]
+    horizons_from_first_token_ms: dict[str, float | None]
+    max_inter_chunk_gap_ms: float
+    inter_chunk_gaps_ms: list[float]
+    elapsed_ms: float
+    session_start_ms: float
+    rtf_total: float | None
+    rtf_useful: float | None
+    first_presentation_sample: int | None
+    end_presentation_sample: int | None
+    cancelled: bool
+    cancel_to_stop_ms: float | None
+    stale_callbacks_rejected: int
+    prefix_stability_violations: int
+    resources_before: dict[str, Any]
+    resources_peak: dict[str, Any]
+    resources_after: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _merge_peak_resources(current_peak: dict[str, Any], sample: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(current_peak)
+    for key in (
+        "cpu_rss_mib",
+        "gpu_torch_allocated_mib",
+        "gpu_torch_reserved_mib",
+        "gpu_torch_max_allocated_mib",
+        "gpu_torch_max_reserved_mib",
+        "gpu_nvml_device_used_mib",
+        "gpu_nvml_process_mib",
+    ):
+        a = merged.get(key)
+        b = sample.get(key)
+        if b is not None and (a is None or float(b) > float(a)):
+            merged[key] = b
+    if sample.get("gpu_nvml_device_total_mib") is not None:
+        merged["gpu_nvml_device_total_mib"] = sample["gpu_nvml_device_total_mib"]
+    if sample.get("gpu_telemetry_source") not in (None, "none"):
+        merged["gpu_telemetry_source"] = sample["gpu_telemetry_source"]
+    merged["gpu_available"] = bool(merged.get("gpu_available") or sample.get("gpu_available"))
+    return merged
+
+
+class DotsIncrementalUtterance:
+    """Single-utterance incremental controller enforcing V3 audio, epoch, and cancel invariants."""
+
+    def __init__(
+        self,
+        backend: DotsBackendProtocol,
+        clock: TimelineClock,
+        *,
+        run_id: str,
+        session_id: str,
+        turn_id: str,
+        cold_or_warm: str = "warm",
+        prompt_audio_path: str | None = None,
+        prompt_text: str | None = None,
+        template_name: str = "tts_interleave",
+        speaker_scale: float = 1.5,
+        eos_threshold: float = 0.8,
+        initial_silence_audio_tokens: int | None = None,
+        target_sample_rate: int = PRESENTATION_SAMPLE_RATE,
+        trace_writer: JsonlTraceWriter | None = None,
+        on_audio: Callable[[AudioSpan], None] | None = None,
+        onset_detector: SpeechOnsetDetector | None = None,
+    ) -> None:
+        self._backend = backend
+        self._clock = clock
+        self.run_id = run_id
+        self.session_id = session_id
+        self.turn_id = turn_id
+        self.cold_or_warm = cold_or_warm
+        self._trace = trace_writer
+        self._on_audio = on_audio
+
+        # Each utterance owns a strictly fresh monotonic epoch on the shared timeline.
+        self.epoch: int = self._clock.bump_epoch()
+        self._start_ns: int = monotonic_ns()
+        self._resources_before = self._backend.sample_resources()
+        self._resources_peak = dict(self._resources_before)
+
+        t_sess0 = monotonic_ns()
+        self._native = self._backend.start_session(
+            prompt_audio_path=prompt_audio_path,
+            prompt_text=prompt_text,
+            template_name=template_name,
+            speaker_scale=speaker_scale,
+            eos_threshold=eos_threshold,
+            initial_silence_audio_tokens=initial_silence_audio_tokens,
+        )
+        self._session_start_ns = monotonic_ns() - t_sess0
+        self._resources_peak = _merge_peak_resources(
+            self._resources_peak, self._backend.sample_resources()
+        )
+
+        self.template_name: str = str(getattr(self._native, "template_name", template_name))
+        self.interleave_mode: str = str(
+            getattr(self._native, "interleave_mode", "buffered_ratio")
+        )
+        self.initial_lookahead: int = int(getattr(self._native, "initial_lookahead", 3))
+        self.ta_per_tta: int = int(getattr(self._native, "ta_per_tta", 1))
+        self.warmup_ta: int = int(getattr(self._native, "warmup_ta", 0))
+        self.initial_silence_audio_tokens: int = int(
+            getattr(
+                self._native,
+                "_initial_silence_audio_tokens",
+                0 if self.template_name == "tts_interleave_pair" else 1,
+            )
+        )
+
+        self._resampler = StatefulResampler(
+            source_rate=self._backend.sample_rate,
+            target_rate=target_sample_rate,
+        )
+        self._onset = onset_detector or SpeechOnsetDetector(
+            sample_rate=target_sample_rate
+        )
+        self._text_feeder: IncrementalTextFeeder | None = None
+
+        self._tokens_pushed: int = 0
+        self._first_token_ns: int | None = None
+        self._pending_quota_tokens: int = 0
+        self._decoded_patches: int = 0
+        self._empty_vocoder_returns: int = 0
+        self._finish_text_calls: int = 0
+        self._finish_chunks: int = 0
+        self._tail_samples_48k: int = 0
+        self._source_sample_cursor: int = 0
+        self._emitted_spans: list[AudioSpan] = []
+        self._chunk_records: list[dict[str, Any]] = []
+        self._inter_chunk_gaps_ms: list[float] = []
+        self._last_chunk_ns: int | None = None
+        self._first_presentation_sample: int | None = None
+        self._end_presentation_sample: int | None = None
+
+        self._finished: bool = False
+        self._cancelled: bool = False
+        self._cancel_receipt: CancelReceipt | None = None
+        self._stale_callbacks_rejected: int = 0
+        self._outcome: str = "active"
+        self._end_ns: int | None = None
+
+        self._emit_trace(
+            event="utterance_start",
+            service_ns=self._session_start_ns,
+            detail={
+                "template_name": self.template_name,
+                "interleave_mode": self.interleave_mode,
+                "initial_lookahead": self.initial_lookahead,
+                "ta_per_tta": self.ta_per_tta,
+                "warmup_ta": self.warmup_ta,
+                "initial_silence_audio_tokens": self.initial_silence_audio_tokens,
+                "cold_or_warm": self.cold_or_warm,
+                "has_prompt_audio": prompt_audio_path is not None,
+                "has_prompt_text": bool(prompt_text),
+            },
+        )
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self._cancelled
+
+    @property
+    def is_finished(self) -> bool:
+        return self._finished
+
+    @property
+    def emitted_spans(self) -> tuple[AudioSpan, ...]:
+        return tuple(self._emitted_spans)
+
+    @property
+    def stale_callbacks_rejected(self) -> int:
+        return self._stale_callbacks_rejected
+
+    @property
+    def total_valid_samples_48k(self) -> int:
+        return sum(span.valid_samples for span in self._emitted_spans)
+
+    @property
+    def total_useful_speech_samples_48k(self) -> int:
+        return self._onset.useful_speech_samples
+
+    def _emit_trace(
+        self,
+        *,
+        event: str,
+        source_sample_start: int | None = None,
+        source_sample_end: int | None = None,
+        first_sample: int | None = None,
+        end_sample: int | None = None,
+        valid_samples: int | None = None,
+        kind: str | None = None,
+        service_ns: int | None = None,
+        outcome: str = "ok",
+        detail: dict[str, Any] | None = None,
+    ) -> None:
+        if self._trace is None:
+            return
+        self._trace.write(
+            TraceEvent(
+                run=self.run_id,
+                session=self.session_id,
+                turn=self.turn_id,
+                epoch=self.epoch,
+                seq=self._clock.next_sequence(),
+                event=event,
+                clock_id=self._clock.clock_id,
+                monotonic_ns=monotonic_ns(),
+                trace_kind=self._backend.trace_kind,
+                source_sample_start=source_sample_start,
+                source_sample_end=source_sample_end,
+                first_sample=first_sample,
+                end_sample=end_sample,
+                rate_hz=self._backend.sample_rate,
+                target_rate_hz=self._clock.sample_rate,
+                valid_samples=valid_samples,
+                kind=kind,
+                media_pts=first_sample,
+                service_ns=service_ns,
+                outcome=outcome,
+                detail=detail or {},
+            )
+        )
+
+    def _accept_or_reject_epoch(self, callback_epoch: int, *, source: str) -> bool:
+        if self._cancelled or callback_epoch != self.epoch or not self._clock.is_epoch_current(callback_epoch):
+            self._stale_callbacks_rejected += 1
+            self._emit_trace(
+                event="stale_callback_rejected",
+                outcome="rejected_stale",
+                detail={
+                    "callback_epoch": int(callback_epoch),
+                    "utterance_epoch": self.epoch,
+                    "active_clock_epoch": self._clock.active_epoch,
+                    "cancelled": self._cancelled,
+                    "source": source,
+                },
+            )
+            return False
+        return True
+
+    def inject_late_callback(
+        self,
+        pcm: np.ndarray,
+        *,
+        epoch: int | None = None,
+    ) -> bool:
+        """Deliver a synthetic late/reordered provider callback through the exact epoch fence.
+
+        Returns True only if accepted; returns False when rejected as stale.
+        """
+        cb_epoch = self.epoch if epoch is None else int(epoch)
+        if not self._accept_or_reject_epoch(cb_epoch, source="late_callback"):
+            return False
+        arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
+        if len(arr) == 0:
+            return True
+        self._ingest_source_pcm(
+            arr,
+            callback_epoch=cb_epoch,
+            patch_index=None,
+            token_index=self._tokens_pushed,
+            from_finish=False,
+            is_tail_flush=False,
+        )
+        return True
+
+    def _ingest_source_pcm(
+        self,
+        source_pcm: np.ndarray,
+        *,
+        callback_epoch: int,
+        patch_index: int | None,
+        token_index: int | None,
+        from_finish: bool,
+        is_tail_flush: bool,
+    ) -> AudioSpan | None:
+        if not self._accept_or_reject_epoch(callback_epoch, source="pcm_emit"):
+            return None
+
+        src_start = self._source_sample_cursor
+        src_end = src_start + len(source_pcm)
+        self._source_sample_cursor = src_end
+
+        pcm_48k = self._resampler.process(source_pcm)
+        if len(pcm_48k) == 0:
+            return None
+        return self._emit_target_pcm(
+            pcm_48k,
+            valid_samples=len(pcm_48k),
+            source_sample_start=src_start,
+            source_sample_end=src_end,
+            patch_index=patch_index,
+            token_index=token_index,
+            from_finish=from_finish,
+            is_tail_flush=is_tail_flush,
+        )
+
+    def _emit_target_pcm(
+        self,
+        pcm_48k: np.ndarray,
+        *,
+        valid_samples: int,
+        source_sample_start: int,
+        source_sample_end: int,
+        patch_index: int | None,
+        token_index: int | None,
+        from_finish: bool,
+        is_tail_flush: bool,
+    ) -> AudioSpan | None:
+        if not self._accept_or_reject_epoch(self.epoch, source="target_emit"):
+            return None
+
+        now_ns = monotonic_ns()
+        if self._last_chunk_ns is not None:
+            gap_ms = (now_ns - self._last_chunk_ns) / 1e6
+            self._inter_chunk_gaps_ms.append(gap_ms)
+        self._last_chunk_ns = now_ns
+
+        onset_obs = self._onset.observe(pcm_48k, valid_samples=valid_samples)
+        if is_tail_flush:
+            kind: ChunkKind = "tail"
+        elif onset_obs.contains_useful_speech:
+            kind = "speech"
+        else:
+            kind = "initial_silence"
+
+        first_sample, end_sample = self._clock.allocate_interval(len(pcm_48k))
+        if self._first_presentation_sample is None:
+            self._first_presentation_sample = first_sample
+        self._end_presentation_sample = end_sample
+
+        if from_finish:
+            self._finish_chunks += 1
+            self._tail_samples_48k += valid_samples
+
+        span = AudioSpan(
+            session=self.session_id,
+            turn=self.turn_id,
+            epoch=self.epoch,
+            sequence=self._clock.next_sequence(),
+            clock_id=self._clock.clock_id,
+            monotonic_ns=now_ns,
+            first_sample=first_sample,
+            end_sample=end_sample,
+            sample_rate=self._clock.sample_rate,
+            valid_samples=valid_samples,
+            kind=kind,
+            source_sample_start=source_sample_start,
+            source_sample_end=source_sample_end,
+            source_sample_rate=self._backend.sample_rate,
+            pcm=pcm_48k,
+            is_useful_speech=onset_obs.contains_useful_speech,
+            useful_speech_offset_samples=onset_obs.onset_offset_in_chunk,
+            patch_index=patch_index,
+            token_index=token_index,
+            from_finish=from_finish,
+        )
+        self._emitted_spans.append(span)
+
+        cum_valid = self.total_valid_samples_48k
+        cum_useful = self._onset.useful_speech_samples
+        elapsed_ms = (now_ns - self._start_ns) / 1e6
+        elapsed_from_first_token_ms = (
+            (now_ns - self._first_token_ns) / 1e6
+            if self._first_token_ns is not None
+            else elapsed_ms
+        )
+        self._chunk_records.append(
+            {
+                "elapsed_ms": elapsed_ms,
+                "elapsed_from_first_token_ms": elapsed_from_first_token_ms,
+                "first_sample": first_sample,
+                "end_sample": end_sample,
+                "valid_samples": valid_samples,
+                "cumulative_valid_samples": cum_valid,
+                "cumulative_useful_samples": cum_useful,
+                "kind": kind,
+                "from_finish": from_finish,
+                "patch_index": patch_index,
+                "token_index": token_index,
+                "chunk_rms_dbfs": round(onset_obs.chunk_rms_dbfs, 2),
+                "onset_detected_in_chunk": onset_obs.onset_detected_in_chunk,
+            }
+        )
+
+        self._emit_trace(
+            event="audio_span",
+            source_sample_start=source_sample_start,
+            source_sample_end=source_sample_end,
+            first_sample=first_sample,
+            end_sample=end_sample,
+            valid_samples=valid_samples,
+            kind=kind,
+            detail={
+                "from_finish": from_finish,
+                "is_tail_flush": is_tail_flush,
+                "is_useful_speech": onset_obs.contains_useful_speech,
+                "onset_detected_in_chunk": onset_obs.onset_detected_in_chunk,
+                "useful_speech_offset_samples": onset_obs.onset_offset_in_chunk,
+                "chunk_rms_dbfs": round(onset_obs.chunk_rms_dbfs, 2),
+                "patch_index": patch_index,
+                "token_index": token_index,
+                "cumulative_valid_samples": cum_valid,
+                "cumulative_useful_samples": cum_useful,
+            },
+        )
+        if onset_obs.onset_detected_in_chunk:
+            self._emit_trace(
+                event="first_useful_speech",
+                first_sample=first_sample + (onset_obs.onset_offset_in_chunk or 0),
+                end_sample=end_sample,
+                valid_samples=onset_obs.useful_samples_in_chunk,
+                kind="speech",
+                detail={
+                    "initial_silence_samples_48k": self._onset.initial_silence_samples,
+                    "initial_silence_ms": round(
+                        samples_to_ms(self._onset.initial_silence_samples, self._clock.sample_rate),
+                        3,
+                    ),
+                    "elapsed_ms": round(elapsed_ms, 3),
+                },
+            )
+
+        if self._on_audio is not None:
+            self._on_audio(span)
+        return span
+
+    def push_text_token(self, token_id: int) -> list[AudioSpan]:
+        """Push one TTS token ID and consume ALL audio returns (including empty vocoder yields)."""
+        if self._cancelled:
+            self._accept_or_reject_epoch(self.epoch, source="push_text_token_after_cancel")
+            return []
+        if self._finished:
+            raise RuntimeError("Cannot push_text_token() after finish_text().")
+
+        tid = int(token_id)
+        if self._first_token_ns is None:
+            self._first_token_ns = monotonic_ns()
+        self._tokens_pushed += 1
+        self._pending_quota_tokens += 1
+        next_quota = interleave_text_quota(
+            self._decoded_patches,
+            interleave_mode=self.interleave_mode,
+            initial_lookahead=self.initial_lookahead,
+            ta_per_tta=self.ta_per_tta,
+            warmup_ta=self.warmup_ta,
+        )
+        expects_decode = self._pending_quota_tokens >= next_quota
+
+        t0 = monotonic_ns()
+        raw_out = self._native.push_text_token(tid)
+        service_ns = monotonic_ns() - t0
+
+        patch_idx: int | None = None
+        if expects_decode:
+            patch_idx = self._decoded_patches
+            self._decoded_patches += 1
+            self._pending_quota_tokens -= next_quota
+
+        arrays = _normalize_pcm_output(raw_out)
+        if expects_decode and not arrays:
+            self._empty_vocoder_returns += 1
+
+        self._emit_trace(
+            event="push_text_token",
+            service_ns=service_ns,
+            detail={
+                "token_index": self._tokens_pushed,
+                "token_id": tid,
+                "expects_decode": expects_decode,
+                "patch_index": patch_idx,
+                "returned_chunks": len(arrays),
+                "returned_source_samples": sum(len(a) for a in arrays),
+                "empty_vocoder_return": bool(expects_decode and not arrays),
+            },
+        )
+
+        emitted: list[AudioSpan] = []
+        for arr in arrays:
+            span = self._ingest_source_pcm(
+                arr,
+                callback_epoch=self.epoch,
+                patch_index=patch_idx,
+                token_index=self._tokens_pushed,
+                from_finish=False,
+                is_tail_flush=False,
+            )
+            if span is not None:
+                emitted.append(span)
+
+        if expects_decode:
+            sample_fn = self._backend.sample_resources
+            try:
+                res_sample = sample_fn(fast_only=True)  # type: ignore[call-arg]
+            except TypeError:
+                res_sample = sample_fn()
+            self._resources_peak = _merge_peak_resources(
+                self._resources_peak, res_sample
+            )
+        return emitted
+
+    def push_text_delta(
+        self,
+        delta: str,
+        *,
+        holdback_tokens: int = 1,
+    ) -> list[AudioSpan]:
+        """Push incremental UTF-8 text via prefix-stable tokenizer into native push_text_token()."""
+        if self._cancelled:
+            self._accept_or_reject_epoch(self.epoch, source="push_text_delta_after_cancel")
+            return []
+        if self._text_feeder is None:
+            self._text_feeder = IncrementalTextFeeder(
+                self._backend.tokenizer,
+                holdback_tokens=holdback_tokens,
+            )
+        commit = self._text_feeder.push_text(delta)
+        emitted: list[AudioSpan] = []
+        for token_id in commit.new_token_ids:
+            emitted.extend(self.push_text_token(token_id))
+        return emitted
+
+    def finish_text(self, *, right_pad_to_10ms_frame: bool = False) -> list[AudioSpan]:
+        """Drain finish_text() ONCE on normal EOF, including vocoder and resampler tails.
+
+        Never drains a cancelled utterance. Raises if called more than once or after cancel.
+        """
+        if self._cancelled:
+            raise RuntimeError(
+                "Cannot call finish_text() on a cancelled utterance; cancelled audio must never drain."
+            )
+        if self._finished:
+            raise RuntimeError("finish_text() may only be called once per utterance.")
+
+        emitted: list[AudioSpan] = []
+        if self._text_feeder is not None and not self._text_feeder.is_finished:
+            final_commit = self._text_feeder.finish()
+            for token_id in final_commit.new_token_ids:
+                emitted.extend(self.push_text_token(token_id))
+
+        self._finish_text_calls += 1
+        t0 = monotonic_ns()
+        self._emit_trace(
+            event="finish_text_start",
+            detail={"tokens_pushed": self._tokens_pushed, "decoded_patches": self._decoded_patches},
+        )
+
+        stream = self._native.finish_text()
+        try:
+            for raw_chunk in stream:
+                if self._cancelled:
+                    # Cancel fired mid-drain: stop immediately without draining remaining chunks.
+                    self._accept_or_reject_epoch(self.epoch, source="finish_text_mid_cancel")
+                    break
+                arrays = _normalize_pcm_output(raw_chunk)
+                for arr in arrays:
+                    span = self._ingest_source_pcm(
+                        arr,
+                        callback_epoch=self.epoch,
+                        patch_index=None,
+                        token_index=self._tokens_pushed,
+                        from_finish=True,
+                        is_tail_flush=True,
+                    )
+                    if span is not None:
+                        emitted.append(span)
+        finally:
+            close_fn = getattr(stream, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+        if self._cancelled:
+            return emitted
+
+        # Sync decoded patch count if exposed by native session.
+        native_patches = getattr(self._native, "_decoded_patch_count", None)
+        if isinstance(native_patches, int) and native_patches > self._decoded_patches:
+            self._decoded_patches = native_patches
+
+        # Flush stateful resampler tail on normal EOF.
+        tail_pcm, tail_valid = self._resampler.flush()
+        if len(tail_pcm) > 0:
+            span = self._emit_target_pcm(
+                tail_pcm,
+                valid_samples=tail_valid,
+                source_sample_start=self._source_sample_cursor,
+                source_sample_end=self._source_sample_cursor,
+                patch_index=None,
+                token_index=self._tokens_pushed,
+                from_finish=True,
+                is_tail_flush=True,
+            )
+            if span is not None:
+                emitted.append(span)
+
+        # Optional tagged right padding for short replies onto 10 ms frame grid (480 samples).
+        if right_pad_to_10ms_frame and self._end_presentation_sample is not None:
+            rem = self._end_presentation_sample % AUDIO_FRAME_SAMPLES_10MS
+            if rem != 0:
+                pad_len = AUDIO_FRAME_SAMPLES_10MS - rem
+                pad_first, pad_end = self._clock.allocate_interval(pad_len)
+                self._end_presentation_sample = pad_end
+                pad_span = AudioSpan(
+                    session=self.session_id,
+                    turn=self.turn_id,
+                    epoch=self.epoch,
+                    sequence=self._clock.next_sequence(),
+                    clock_id=self._clock.clock_id,
+                    monotonic_ns=monotonic_ns(),
+                    first_sample=pad_first,
+                    end_sample=pad_end,
+                    sample_rate=self._clock.sample_rate,
+                    valid_samples=0,
+                    kind="padding",
+                    source_sample_start=self._source_sample_cursor,
+                    source_sample_end=self._source_sample_cursor,
+                    source_sample_rate=self._backend.sample_rate,
+                    pcm=np.zeros(pad_len, dtype=np.float32),
+                    is_useful_speech=False,
+                    from_finish=True,
+                )
+                self._emitted_spans.append(pad_span)
+                emitted.append(pad_span)
+                if self._on_audio is not None:
+                    self._on_audio(pad_span)
+
+        finish_service_ns = monotonic_ns() - t0
+        self._finished = True
+        self._outcome = "completed"
+        self._end_ns = monotonic_ns()
+        # Release per-utterance GPU KV/vocoder state on normal EOF so completed
+        # utterances never retain VRAM across turns.
+        release_fn = getattr(self._backend, "release_completed_session", None)
+        if callable(release_fn):
+            release_fn(self._native)
+        self._resources_peak = _merge_peak_resources(
+            self._resources_peak, self._backend.sample_resources()
+        )
+
+        self._emit_trace(
+            event="eof",
+            source_sample_start=0,
+            source_sample_end=self._source_sample_cursor,
+            first_sample=self._first_presentation_sample,
+            end_sample=self._end_presentation_sample,
+            valid_samples=self.total_valid_samples_48k,
+            kind="eof",
+            service_ns=finish_service_ns,
+            outcome="completed",
+            detail={
+                "finish_text_calls": self._finish_text_calls,
+                "finish_chunks": self._finish_chunks,
+                "tail_samples_48k": self._tail_samples_48k,
+                "useful_speech_samples_48k": self._onset.useful_speech_samples,
+                "initial_silence_samples_48k": self._onset.initial_silence_samples,
+            },
+        )
+        return emitted
+
+    def cancel(self, *, reason: str = "interrupted") -> CancelReceipt:
+        """Cancel immediately WITHOUT draining finish_text(), advance epoch, and destroy state."""
+        if self._cancel_receipt is not None:
+            return self._cancel_receipt
+
+        t0 = monotonic_ns()
+        # Advance epoch FIRST so all late callbacks immediately fail epoch checks before teardown.
+        self._cancelled = True
+        new_epoch = self._clock.bump_epoch()
+        abort_detail = self._backend.abort_session(self._native)
+        cancel_to_stop_ns = monotonic_ns() - t0
+        cancel_to_stop_ms = cancel_to_stop_ns / 1e6
+
+        self._outcome = "cancelled"
+        self._end_ns = monotonic_ns()
+        self._resources_peak = _merge_peak_resources(
+            self._resources_peak, self._backend.sample_resources()
+        )
+
+        self._cancel_receipt = CancelReceipt(
+            session=self.session_id,
+            turn=self.turn_id,
+            cancelled_epoch=self.epoch,
+            new_active_epoch=new_epoch,
+            reason=reason,
+            cancel_to_stop_ms=round(cancel_to_stop_ms, 3),
+            drained_finish_text=False,
+            emitted_samples_before_cancel_48k=self.total_valid_samples_48k,
+            abort_detail=abort_detail,
+        )
+        self._emit_trace(
+            event="cancelled",
+            first_sample=self._first_presentation_sample,
+            end_sample=self._end_presentation_sample,
+            valid_samples=self.total_valid_samples_48k,
+            kind="cancelled",
+            service_ns=cancel_to_stop_ns,
+            outcome="cancelled",
+            detail={
+                "reason": reason,
+                "new_active_epoch": new_epoch,
+                "drained_finish_text": False,
+                "finish_text_calls": self._finish_text_calls,
+                "abort_detail": abort_detail,
+            },
+        )
+        return self._cancel_receipt
+
+    def concatenated_valid_pcm(self) -> np.ndarray:
+        """Return concatenated valid 48 kHz mono float32 PCM (excluding right padding)."""
+        pieces = [
+            span.pcm[: span.valid_samples]
+            for span in self._emitted_spans
+            if span.valid_samples > 0
+        ]
+        if not pieces:
+            return np.zeros(0, dtype=np.float32)
+        return np.concatenate(pieces).astype(np.float32, copy=False)
+
+    def summary(self) -> UtteranceSummary:
+        """Return complete structured metrics for this utterance."""
+        end_ns = self._end_ns if self._end_ns is not None else monotonic_ns()
+        elapsed_ms = (end_ns - self._start_ns) / 1e6
+        total_samples = sum(span.num_samples for span in self._emitted_spans)
+        total_valid = self.total_valid_samples_48k
+        total_dur_s = total_valid / float(self._clock.sample_rate)
+        useful_samples = self._onset.useful_speech_samples
+        useful_dur_s = useful_samples / float(self._clock.sample_rate)
+        elapsed_s = elapsed_ms / 1000.0
+
+        horizons = compute_useful_speech_horizons(
+            self._chunk_records,
+            sample_rate=self._clock.sample_rate,
+        )
+        horizons_from_first_token = compute_useful_speech_horizons(
+            [
+                {**rec, "elapsed_ms": rec["elapsed_from_first_token_ms"]}
+                for rec in self._chunk_records
+            ],
+            sample_rate=self._clock.sample_rate,
+        )
+        resources_after = self._backend.sample_resources()
+        peak = _merge_peak_resources(self._resources_peak, resources_after)
+
+        return UtteranceSummary(
+            run_id=self.run_id,
+            session=self.session_id,
+            turn=self.turn_id,
+            epoch=self.epoch,
+            trace_kind=self._backend.trace_kind,
+            backend_name=self._backend.backend_name,
+            cold_or_warm=self.cold_or_warm,
+            outcome=self._outcome,
+            template_name=self.template_name,
+            initial_silence_audio_tokens=self.initial_silence_audio_tokens,
+            source_sample_rate=self._backend.sample_rate,
+            target_sample_rate=self._clock.sample_rate,
+            tokens_pushed=self._tokens_pushed,
+            decoded_patches=self._decoded_patches,
+            empty_vocoder_returns=self._empty_vocoder_returns,
+            finish_text_calls=self._finish_text_calls,
+            finish_chunks=self._finish_chunks,
+            total_source_samples=self._source_sample_cursor,
+            total_samples_48k=total_samples,
+            total_valid_samples_48k=total_valid,
+            tail_samples_48k=self._tail_samples_48k,
+            initial_silence_samples_48k=self._onset.initial_silence_samples,
+            initial_silence_ms=round(
+                samples_to_ms(self._onset.initial_silence_samples, self._clock.sample_rate),
+                3,
+            ),
+            first_useful_speech_sample_48k=self._onset.onset_sample,
+            useful_speech_samples_48k=useful_samples,
+            useful_speech_ms=round(
+                samples_to_ms(useful_samples, self._clock.sample_rate), 3
+            ),
+            horizons_ms={
+                k: (None if v is None else round(v, 3)) for k, v in horizons.items()
+            },
+            horizons_from_first_token_ms={
+                k: (None if v is None else round(v, 3))
+                for k, v in horizons_from_first_token.items()
+            },
+            max_inter_chunk_gap_ms=round(
+                max(self._inter_chunk_gaps_ms, default=0.0), 3
+            ),
+            inter_chunk_gaps_ms=[round(g, 3) for g in self._inter_chunk_gaps_ms],
+            elapsed_ms=round(elapsed_ms, 3),
+            session_start_ms=round(self._session_start_ns / 1e6, 3),
+            rtf_total=round(elapsed_s / total_dur_s, 4) if total_dur_s > 0 else None,
+            rtf_useful=round(elapsed_s / useful_dur_s, 4) if useful_dur_s > 0 else None,
+            first_presentation_sample=self._first_presentation_sample,
+            end_presentation_sample=self._end_presentation_sample,
+            cancelled=self._cancelled,
+            cancel_to_stop_ms=(
+                None
+                if self._cancel_receipt is None
+                else self._cancel_receipt.cancel_to_stop_ms
+            ),
+            stale_callbacks_rejected=self._stale_callbacks_rejected,
+            prefix_stability_violations=(
+                0
+                if self._text_feeder is None
+                else self._text_feeder.stability_violations
+            ),
+            resources_before=self._resources_before,
+            resources_peak=peak,
+            resources_after=resources_after,
+        )
