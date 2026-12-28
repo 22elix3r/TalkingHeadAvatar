@@ -76,6 +76,11 @@ CEILING_TOTAL_FRAMES = CEILING_DURATION_S * VIDEO_FPS  # 1350
 INTERRUPTION_FRAME_ID = int(30.5 * VIDEO_FPS)  # frame 915, sample 1,464,000
 
 
+def _ease(u: float) -> float:
+    """One-way cosine transition with zero velocity at both ends."""
+    return 0.5 - 0.5 * math.cos(math.pi * min(1.0, max(0.0, u)))
+
+
 def _smooth_bump(t: float, t0: float, t1: float) -> float:
     """C1 raised-cosine pulse in [0, 1] supported on [t0, t1]."""
     if t <= t0 or t >= t1:
@@ -259,8 +264,18 @@ def build_45s_performance_timeline(
             yaw = 3.8 * _trapezoid(t, 10.6, 14.5, 0.6) + 1.4 * math.sin(0.5 * t)
             pitch = -2.4 * _trapezoid(t, 10.5, 12.1, 0.4) + 0.8 * math.sin(0.7 * t)
             roll = 1.8 * math.sin(0.35 * (t - 10.0))
+            # Join listening continuously, then turn into the first speech
+            # pose before the beat instead of stepping nine degrees at 15 s.
+            join = _ease((t - 10.0) / 0.55)
+            yaw = (1 - join) * 2.6 * math.sin(0.31 * t) + join * yaw
+            pitch = (1 - join) * -1.2 * math.sin(0.24 * t + 0.4) + join * pitch
+            roll = (1 - join) * 1.4 * math.sin(0.19 * t + 0.8) + join * roll
+            turn_in = _ease(t - 14.0)
+            yaw = (1 - turn_in) * yaw - 8.0 * turn_in
+            pitch *= 1 - turn_in
+            roll *= 1 - turn_in
             controls["brow_raise"] = 0.48 * _trapezoid(t, 10.6, 12.3, 0.35)
-            controls["gaze_x"] = 0.15 * math.sin(0.4 * (t - 10.0))
+            controls["gaze_x"] = (1 - turn_in) * 0.15 * math.sin(0.4 * (t - 10.0)) - turn_in * 0.032 * yaw
             controls["gaze_y"] = -0.10 * _trapezoid(t, 10.6, 12.0, 0.3)
         elif t < 30.0:
             # 15-30s Articulation showcase across yaw limits (-11.5 to +11.5 deg)
@@ -276,7 +291,7 @@ def build_45s_performance_timeline(
                 # "Five very fine violets": hold near +11 deg yaw limit
                 u = (t - 18.5) / 3.3
                 yaw = 8.0 + 3.5 * math.sin(math.pi * u)
-                pitch = -1.5 + 2.5 * math.sin(math.pi * u)
+                pitch = math.sin(math.pi * u)
                 roll = -2.2 * math.sin(math.pi * u)
                 label = "five_very_fine_violets"
             elif t < 24.5:
@@ -284,21 +299,21 @@ def build_45s_performance_timeline(
                 u = (t - 21.8) / 2.7
                 yaw = 8.0 - 19.5 * (0.5 - 0.5 * math.cos(math.pi * u))
                 pitch = 1.2 * math.sin(math.pi * u)
-                roll = -1.5 + 3.2 * u
+                roll = -1.5 * math.sin(math.pi * u)
                 label = "we_owe_you_two"
             elif t < 26.8:
                 # Short laugh: return toward center with lively slight pitch bob
                 u = (t - 24.5) / 2.3
                 yaw = -11.5 * (1.0 - u) + 2.5 * math.sin(math.pi * u)
                 pitch = -2.5 * math.sin(2.0 * math.pi * u)
-                roll = 2.6 * math.sin(math.pi * u)
+                roll = 2.6 * math.sin(math.pi * u) - 1.8 * _ease(u)
                 label = "short_laugh"
             else:
                 # 26.8-30.0s Rapid speech
                 u = (t - 26.8) / 3.2
-                yaw = 5.5 * math.sin(1.4 * math.pi * u)
-                pitch = 1.8 * math.sin(2.2 * math.pi * u)
-                roll = -1.8 * math.cos(1.3 * math.pi * u)
+                yaw = 5.5 * math.sin(1.5 * math.pi * u)
+                pitch = 1.8 * math.sin(2.0 * math.pi * u)
+                roll = -1.8 * math.cos(math.pi * u)
                 label = "rapid_speech"
             # Subtle eye counter-tracking to hold camera contact during yaw turns
             controls["gaze_x"] = float(np.clip(-0.032 * yaw, -0.45, 0.45))
@@ -307,18 +322,18 @@ def build_45s_performance_timeline(
         elif frame_id < INTERRUPTION_FRAME_ID:
             # 30.0 - 30.5s: Pre-interrupt speech frame (epoch 1)
             turn, epoch, label = 1, 1, "pre_interrupt_speech"
-            u = (t - 30.0) / 0.5
-            yaw = 5.5 * u
-            pitch = 1.0 * u
-            roll = 1.2 * u
-            controls["gaze_x"] = -0.18 * u
+            u = _ease((t - 30.0) / 0.5)
+            yaw = -5.5 + 11.0 * u
+            pitch = u
+            roll = 1.8 - 0.6 * u
+            controls["gaze_x"] = -0.032 * yaw
         elif t < 35.0:
             # 30.5 - 35.0s: ABRUPT INTERRUPTION (epoch 2!)
             # Oral speech cancels immediately; posture & gaze smoothly orient back to caller from current pose.
             turn, epoch, label = 2, 2, "interruption_cutoff" if t < 31.2 else "interruption_listening"
             dt_int = t - (INTERRUPTION_FRAME_ID / float(VIDEO_FPS))
-            # Smooth exponential decay back to attentive camera-facing pose (zero jump at frame 915!)
-            decay = math.exp(-dt_int / 0.45)
+            # Start the return with zero target velocity at the interruption.
+            decay = (1 + dt_int / 0.24) * math.exp(-dt_int / 0.24)
             yaw = 5.5 * decay - 1.5 * _smooth_bump(t, 32.0, 34.8)
             pitch = 1.0 * decay - 2.4 * _smooth_bump(t, 33.1, 34.4)
             roll = 1.2 * decay - 0.9 * _smooth_bump(t, 32.2, 34.6)
@@ -335,7 +350,7 @@ def build_45s_performance_timeline(
             dt_rec = t - 35.0
             yaw = -2.2 * math.sin(0.27 * dt_rec) * (1.0 - 0.4 * (dt_rec / 10.0))
             pitch = 1.4 * _smooth_bump(t, 39.8, 41.0) - 0.7 * math.sin(0.21 * dt_rec)
-            roll = -1.1 * math.sin(0.17 * dt_rec + 0.5)
+            roll = -1.1 * math.sin(0.17 * dt_rec + 0.5) * _ease(dt_rec / 0.6)
             controls["gaze_x"] = 0.34 * _trapezoid(t, 37.3, 38.6, 0.22)
             controls["gaze_y"] = -0.12 * _trapezoid(t, 37.3, 38.6, 0.22)
             controls["cheek"] = 0.18 * _trapezoid(t, 40.0, 42.2, 0.5)

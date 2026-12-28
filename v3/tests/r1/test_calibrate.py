@@ -115,3 +115,15 @@ def test_control_priorities_and_kinematic_governor() -> None:
     assert abs(s1.yaw_deg - s0.yaw_deg) <= lim.max_yaw_vel_deg_s / 30.0 + 1e-6
     assert abs(s1.pitch_deg - s0.pitch_deg) <= lim.max_pitch_vel_deg_s / 30.0 + 1e-6
     assert abs(s1.roll_deg - s0.roll_deg) <= lim.max_roll_vel_deg_s / 30.0 + 1e-6
+
+
+def test_pose_governor_brakes_before_a_fixed_target_without_rebounding() -> None:
+    limits = KinematicLimits()
+    gov = ControlGovernor(PoseBounds(-12, 12, -7, 7, -5, 5), limits, dt=1 / 30)
+    samples = [gov.step(ControlState(yaw_deg=1.3))]
+    samples.extend(gov.step(ControlState(yaw_deg=-8, pitch_deg=7, roll_deg=-5)) for _ in range(30))
+    poses = np.array([(s.yaw_deg, s.pitch_deg, s.roll_deg) for s in samples])
+    np.testing.assert_allclose(poses[-1], [-8, 7, -5])
+    speed = np.diff(poses, axis=0) * 30
+    assert np.all(speed * [-1, 1, -1] >= -1e-8)
+    assert np.max(np.abs(np.diff(speed, axis=0))) * 30 <= limits.max_angular_accel_deg_s2 + 1e-8

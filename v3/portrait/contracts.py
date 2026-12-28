@@ -277,10 +277,18 @@ class ControlGovernor:
                 ],
                 dtype=np.float64,
             )
-            clamped_vel = np.clip(raw_vel, -max_vel, max_vel)
             max_dv = self.limits.max_angular_accel_deg_s2 * self.dt
+            # Reserve enough distance to brake to a stationary target. Over n
+            # frames at maximum deceleration, the displacement in units of dt
+            # is n*v - max_dv*n*(n-1)/2. Invert it for the first safe speed.
+            if max_dv > 0:
+                distance = np.abs(raw_vel)
+                n = np.maximum(1, np.ceil((np.sqrt(1 + 8 * distance / max_dv) - 1) / 2))
+                braking_speed = distance / n + max_dv * (n - 1) / 2
+                max_vel = np.minimum(max_vel, braking_speed)
+            clamped_vel = np.clip(raw_vel, -max_vel, max_vel)
             dv = np.clip(clamped_vel - self._prev_vel, -max_dv, max_dv)
-            new_vel = np.clip(self._prev_vel + dv, -max_vel, max_vel)
+            new_vel = self._prev_vel + dv
             new_pose = self._prev_pose + new_vel * self.dt
             new_pose = np.array(
                 self.pose_bounds.clamp(float(new_pose[0]), float(new_pose[1]), float(new_pose[2])),

@@ -67,6 +67,14 @@ def test_48khz_half_open_intervals_and_45s_timeline_contract(tmp_path: Path) -> 
     assert max(st.controls["round"] for st in artic) >= 0.9
     assert max(st.controls["labiodental"] for st in artic) >= 0.9
 
+    # No step to the first yaw cue or rebound after it. Keep the full sweep.
+    yaw = np.array([st.yaw_deg for st in timeline])
+    assert yaw[450] == pytest.approx(-8)
+    assert np.all(np.diff(yaw[450:556]) >= -1e-6)
+    assert np.max(np.abs(np.diff(yaw[420:450]))) * VIDEO_FPS < 22
+    assert yaw.min() <= -11.4 and yaw.max() >= 11.4
+    assert np.all(np.diff(yaw[900:916]) >= -1e-6)
+
     # Interruption at frame 915: epoch increments 1 -> 2, smooth head pose, rapid oral settle
     pre = timeline[INTERRUPTION_FRAME_ID - 1]
     at_int = timeline[INTERRUPTION_FRAME_ID]
