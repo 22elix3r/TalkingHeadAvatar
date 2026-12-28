@@ -1,6 +1,13 @@
 # V3 implementation review • 28 December 2026
 
-**Next milestone — prove the shot with one approved fictional adult.** The current checkout has three standalone experiments. It has no live audio-to-face driver, microphone conversation, streaming browser delivery or verified interruption at the speakers. The [V3 plan](../V3_ONE_AVATAR_PLAN.md) and [trial protocol](../docs/v3/TRIALS.md) define the exit criteria.
+**Next milestone — prove the shot with one approved fictional adult.** The current checkout has standalone experiments and an initial two-process GPU benchmark. It has no live audio-to-face driver, microphone conversation, streaming browser delivery or verified interruption at the speakers. The [V3 plan](../V3_ONE_AVATAR_PLAN.md) and [trial protocol](../docs/v3/TRIALS.md) define the exit criteria.
+
+## Integrated pilot results
+
+- [Blind audition](../docs/v3/VOICE_AUDITION.md) has four synthetic voice directions, five lines and 20 matched delivery pairs. All 60 blind WAVs decoded at 48 kHz. Begin with `v3/artifacts/voice_audition/pilot_v1/blind/README.md`. Keep voice selection open for human review. Only dots was compared across delivery modes.
+- [Voiced pilot](../docs/v3/VOICED_PILOT.md) uses offline timing for one known technical recording. Video and audio each start at zero and last 6.4 s. All 192 frame events validated. Live speech articulation and perceived sync remain open.
+- [GPU co-load](../docs/v3/COLOAD.md) missed the 30 fps target. Encoder output fell from 30.13 fps isolated to 17.94 fps during speech overlap. Peak sampled memory was 9,494 MiB. Prioritize profiling the portrait renderer and reducing encoder buffering before attempting a sustained call.
+- The combined offline suite passed 150 tests and Ruff passed. Generated media, references, mapping keys and run traces stay local.
 
 ## R1 rotation repair
 
@@ -58,6 +65,6 @@ See [portrait instructions](portrait/README.md) and [speech instructions](speech
 ## Next work in order
 
 1. **Review the revised motion.** Use the matched comparison and full clip above. Record remaining defects by timestamp. The silent test remains open until human review.
-2. **Audition a voice.** Use one synthetic adult voice direction and identical held-out text across streaming and full-text conditions. Keep the technical synthetic prompt separate from selection.
-3. **Test the shared GPU budget early.** Run a single controlled benchmark with the fixed portrait and streaming speech simultaneously. Time completed encoded frames, GPU contention, memory, underruns and onset. Compare against isolated runs. Profile the renderer and cache fixed voice conditioning before reducing visual quality. Audition anonymized paired voice samples, including corrections, numbers and sustained speech, against matched controls.
+2. **Rate the blind voice pilot.** Compare the four directions, then the matched delivery pairs. Keep the technical synthetic prompt separate from selection.
+3. **Recover the shared GPU budget.** Repeat the alternating benchmark after each optimization. Time completed encoded frames, GPU contention, memory, underruns and onset. Compare against isolated runs. Profile the renderer and cache fixed voice conditioning before reducing visual quality. Audition anonymized paired voice samples, including corrections, numbers and sustained speech, against matched controls.
 4. **Proceed to R3 after the shot works.** Drive that same character from actual PCM on held-out lines. Compare manually timed motion, teacher and low-lookahead retrieval. Require closure F1 ≥0.90 with the trial protocol and visual review. Next comes R4 browser playback and hard interruption, then R5 dialogue and R6 demo acceptance.
