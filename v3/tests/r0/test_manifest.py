@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import subprocess
 from pathlib import Path
 
 from v3.eval.manifest import (
@@ -102,7 +103,15 @@ def test_git_provenance_degrades_cleanly_outside_git_repo(tmp_path: Path) -> Non
     assert info["git_available"] is False
     assert info["head_sha"] is None
 
-    repo_info = collect_git_provenance()
+    # Exercise both branches even when this suite comes from a source archive.
+    git = ["git", "-C", str(tmp_path)]
+    subprocess.run([*git, "init", "-q", "--object-format=sha1"], check=True)
+    subprocess.run([
+        *git, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+        "-c", "core.hooksPath=/dev/null", "commit", "--no-gpg-sign", "--allow-empty",
+        "-qm", "Fixture for provenance checks",
+    ], check=True)
+    repo_info = collect_git_provenance(repo_root=tmp_path)
     assert repo_info["git_available"] is True
     assert isinstance(repo_info["head_sha"], str) and len(repo_info["head_sha"]) == 40
     assert isinstance(repo_info["tracked_diff_sha256"], str) and len(repo_info["tracked_diff_sha256"]) == 64
