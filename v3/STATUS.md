@@ -2,6 +2,12 @@
 
 **Next milestone — prove the shot with one approved fictional adult.** The current checkout has standalone experiments and an initial two-process GPU benchmark. It has no live audio-to-face driver, microphone conversation, streaming browser delivery or verified interruption at the speakers. The [V3 plan](../V3_ONE_AVATAR_PLAN.md) and [trial protocol](../docs/v3/TRIALS.md) define the exit criteria.
 
+## First live components • isolated checks only
+
+[Live slice](../docs/v3/LIVE_SLICE.md) session coordinator and persistent renderer passed 49 CPU tests via `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest v3/tests/live_render v3/tests/live_session -ra`. Session tests use injected providers. Browser, speech and interruption under combined load remain unverified.
+
+System python3 with torch 2.10.0+cu128 on the 4070 Ti SUPER, GPU lock, `V3_LIVE_RENDER_COMPILE=1 V3_LIVE_RENDER_DEVICE=cuda:0`. Bare cuda failed torch.cuda.set_device at startup. The isolated renderer probe started on the main thread and rendered on one worker. For i=0..129 use yaw 5 sin(0.04 i) degrees, breath phase 0.05 i, epoch i // 65 and pts (i % 65) * 1600. All 130 JPEG byte strings distinct. Startup 5.74 s. Excluding first 10 calls, wall time through returned 720p JPEG p50 29.15 ms, p95 31.03 ms, max 34.28 ms, 33.93 fps unpaced. Peak PyTorch reserved 1090 MiB, not whole-device usage. Misses the 25 ms budget even without speech. Sample frame 39 under `v3/artifacts/live_render/probe_1/sample.jpg`. No speaking quality or sustained throughput claim.
+
 ## Current R1 • six offline Pro takes
 
 The Pro digest passed. See [branch experiments and eye review](../docs/v3/BRANCHED_PERFORMANCE.md) and the [reproduction commands](../docs/v3/VIDEO_CEILING.md). The user prefers the overall appearance of B seed 77 to the previous approach and flags temporal eye instability. Inspect frames 59–75 and 252–253 of `v3/artifacts/flashhead/b_77_512/take.mp4`. The next test must demonstrate selective repair and reliable gaze measurements before integration. No accepted visual or live gate.
