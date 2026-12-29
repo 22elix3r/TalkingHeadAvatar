@@ -486,3 +486,77 @@ def test_non_speech_directed_sustained_closure_survives_speech_cancellation() ->
     # Cleanly reopened after directive ended
     assert out[-1].corrected.lid_phase == LidPhase.OPEN
     assert out[-1].corrected.left_lid_closure < 0.05
+
+
+def test_unobserved_gaze_and_lid_report_zero_confidence_and_prolonged_hold_decays_to_zero() -> None:
+    # 1. All-rejected gaze from frame 0 (e.g., uncalibrated/smeared/occluded) -> 0.0 confidence!
+    ctrl_unobs = OcularController()
+    rejected_seq = [
+        make_obs(i, closure=(0.95 if i % 4 == 0 else 0.0), iris_smeared=True, open_iris_conf=0.0)
+        for i in range(20)
+    ]
+    out_unobs = ctrl_unobs.process_sequence(rejected_seq)
+    for s in out_unobs:
+        assert s.confidence.gaze_observation_accepted is False
+        assert s.confidence.gaze_control_confidence == 0.0
+        assert s.corrected.gaze_held_through_occlusion is False
+
+    # 2. Tracking loss from frame 0 -> lid_control_confidence == 0.0 as well!
+    ctrl_lost = OcularController()
+    s_lost0 = ctrl_lost.step(make_obs(0, detected=False))
+    assert s_lost0.confidence.lid_control_confidence == 0.0
+    assert s_lost0.confidence.gaze_control_confidence == 0.0
+
+    # 3. After valid acquisition: conservative binocular min, gentle short-blink hold, steady decay to ~0!
+    ctrl = OcularController()
+    # Asymmetric eye confidence: left=0.88, right=0.52 -> accepted gaze_ctrl_conf must be min (0.52), not max (0.88)
+    o0 = make_obs(0, yaw_deg=4.0, open_iris_conf=0.88)
+    o0 = OcularObservation(
+        **{
+            **o0.__dict__,
+            "right_eye": EyeObservation(**{**o0.right_eye.__dict__, "open_iris_confidence": 0.52}),
+        }
+    )
+    s0 = ctrl.step(o0)
+    assert s0.confidence.gaze_observation_accepted is True
+    assert s0.confidence.gaze_control_confidence == pytest.approx(0.52, abs=1e-6)
+
+    # Clean high-confidence binocular anchor at frame 1
+    s1 = ctrl.step(make_obs(1, yaw_deg=4.0, open_iris_conf=0.85))
+    assert s1.confidence.gaze_control_confidence == pytest.approx(0.85, abs=1e-6)
+
+    # Short 160 ms blink (4 occluded frames): retains reasonable hold confidence (> 0.65)
+    short_blink = [ctrl.step(make_obs(2 + k, closure=0.95)) for k in range(4)]
+    assert all(s.corrected.gaze_held_through_occlusion for s in short_blink)
+    assert short_blink[-1].confidence.gaze_control_confidence > 0.65
+
+    # Prolonged 3-second unobserved open-eye smear (75 frames): decays strictly below 0.10 (no 0.30 floor!)
+    prolonged = [ctrl.step(make_obs(6 + k, closure=0.0, iris_smeared=True)) for k in range(75)]
+    assert prolonged[-1].confidence.gaze_control_confidence < 0.10
+    assert prolonged[-1].confidence.gaze_control_confidence < prolonged[10].confidence.gaze_control_confidence
+
+
+def test_normal_160ms_blink_reopening_never_false_stalls_and_1frame_expr_spike_blocked() -> None:
+    # 1. Normal 160 ms blink actively reopening on frame 5 must NOT trigger FALSE_STALL
+    ctrl = OcularController(config=ControllerConfig(max_spontaneous_closed_dwell_ms=160.0))
+    closures = [0.0, 0.0, 0.0, 0.98, 1.0, 1.0, 0.82, 0.35, 0.05, 0.0, 0.0]
+    out = ctrl.process_sequence([make_obs(i, closure=cl) for i, cl in enumerate(closures)])
+    assert not any(s.corrected.stall_corrected for s in out)
+    assert not any(s.corrected.lid_phase == LidPhase.STALL_RECOVERY for s in out)
+    assert max(s.corrected.left_lid_closure for s in out) >= 0.92
+    assert out[-1].corrected.lid_phase == LidPhase.OPEN
+
+    # 2. A 1-frame expressive score glitch during active stall suppression must NOT cause re-closure
+    ctrl2 = OcularController(config=ControllerConfig(max_spontaneous_closed_dwell_ms=160.0))
+    obs2 = []
+    for i in range(30):
+        cl = 0.90 if 4 <= i < 24 else 0.0
+        # Inject a single-frame spurious expressive score spike at frame 16 (mid-stall recovery)
+        expr = 0.85 if i == 16 else 0.05
+        obs2.append(make_obs(i, closure=cl, expressive_score=expr))
+    out2 = ctrl2.process_sequence(obs2)
+    assert any(s.corrected.lid_phase == LidPhase.STALL_RECOVERY for s in out2)
+    # Once reopened by stall recovery, lids must stay open across the 1-frame spike at frame 16
+    assert out2[15].corrected.left_lid_closure < 0.15
+    assert out2[16].corrected.left_lid_closure < 0.15
+    assert out2[17].corrected.left_lid_closure < 0.15

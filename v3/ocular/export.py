@@ -362,6 +362,11 @@ def build_ocular_summary(
         default=0.0,
     )
     vergences_deg = [math.degrees(s.corrected.vergence_rad) for s in ok_25]
+    gaze_ctrl_confs = [s.confidence.gaze_control_confidence for s in ok_25]
+    max_disconj_deg = max(
+        (math.degrees(s.confidence.binocular_disconjugacy_rad) for s in ok_25),
+        default=0.0,
+    )
     total_valid_48k = sum(s.valid_samples_48k for s in ok_25)
 
     group_boundary_anomalies = sum(
@@ -436,9 +441,26 @@ def build_ocular_summary(
             "smeared_iris_frames_25hz": sum(
                 1 for s in ok_25 if (s.raw.left_iris_smeared or s.raw.right_iris_smeared)
             ),
+            "gaze_observations_accepted_25hz": sum(
+                1 for s in ok_25 if s.confidence.gaze_observation_accepted
+            ),
             "gaze_observations_rejected_25hz": sum(
                 1 for s in ok_25 if not s.confidence.gaze_observation_accepted
             ),
+            "uninitialized_gaze_frames_25hz": sum(
+                1
+                for s in ok_25
+                if (
+                    not s.confidence.gaze_observation_accepted
+                    and s.confidence.gaze_control_confidence == 0.0
+                )
+            ),
+            "mean_gaze_control_confidence": (
+                round(sum(gaze_ctrl_confs) / len(gaze_ctrl_confs), 4)
+                if gaze_ctrl_confs
+                else 0.0
+            ),
+            "max_binocular_disconjugacy_deg": round(max_disconj_deg, 4),
             "group_boundary_anomalies_25hz": group_boundary_anomalies,
             "saccade_count": saccade_count,
             "peak_corrected_gaze_vel_deg_s": round(peak_gaze_vel_deg_s, 3),
@@ -453,6 +475,7 @@ def build_ocular_summary(
         "limitations": [
             "Outputs typed ocular control tracks only; performs no pixel synthesis or 3D rendering.",
             "Head-local gaze inversion assumes spherical eyeball geometry and canonical inter-canthus scale.",
+            "Unsupervised causal binocular calibration corrects gaze-invariant symmetric lateral (vergence) and antisymmetric vertical origin biases under a nominal conversational distance prior; absolute common vertical/horizontal gaze zeroing requires explicit neutral-target calibration.",
             "Offline take export does not prove live end-to-end latency, browser playout, or visual quality.",
         ],
     }

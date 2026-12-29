@@ -193,6 +193,7 @@ class OcularGeometryConfig:
     palpebral_width_m: float = 0.0273
     eyeball_radius_m: float = 0.0120
     eyeball_setback_m: float = 0.0040
+    eyeball_x_offset_m: float = 0.0
     eyeball_y_offset_m: float = 0.0
     iris_radius_m: float = 0.00585
     pupil_radius_m: float = 0.00255
@@ -218,6 +219,7 @@ class OcularGeometryConfig:
             if val <= 0.0:
                 raise OcularContractError(f"{attr} must be > 0, got {val}")
         _require_finite(self.eyeball_setback_m, "eyeball_setback_m")
+        _require_finite(self.eyeball_x_offset_m, "eyeball_x_offset_m")
         _require_finite(self.eyeball_y_offset_m, "eyeball_y_offset_m")
         min_v = _require_finite(self.min_vergence_rad, "min_vergence_rad")
         max_v = _require_finite(self.max_vergence_rad, "max_vergence_rad")
@@ -232,7 +234,7 @@ class OcularGeometryConfig:
 
 @dataclass(frozen=True)
 class ObserverConfig:
-    """Thresholds for landmark-based lid/iris confidence and occlusion gating."""
+    """Thresholds for landmark-based lid/iris confidence, occlusion gating, and causal calibration."""
 
     geometry: OcularGeometryConfig = field(default_factory=OcularGeometryConfig)
     default_open_aperture_norm: float = 0.105
@@ -248,6 +250,19 @@ class ObserverConfig:
     smear_sharpness_ratio_floor: float = 0.55
     texture_flicker_spike_threshold: float = 2.6
     border_margin_px: float = 6.0
+    # Causal robust binocular anatomical-origin calibration (never relaxes disconjugacy gates)
+    enable_causal_binocular_calibration: bool = True
+    min_calibration_frames: int = 5
+    max_calibration_samples: int = 60
+    max_calibration_vergence_mad_rad: float = math.radians(3.5)
+    max_calibration_vertical_mad_rad: float = math.radians(2.5)
+    max_calibration_vertical_candidate_rad: float = math.radians(8.0)
+    max_calibration_x_offset_m: float = 0.0040
+    max_calibration_y_asym_m: float = 0.0025
+    max_auto_calibration_confidence: float = 0.88
+    calibration_min_aperture_factor: float = 1.4
+    calibration_min_pupil_visible: float = 0.85
+    calibration_max_head_angle_deg: float = 15.0
 
 
 @dataclass(frozen=True)
@@ -291,10 +306,14 @@ class ControllerConfig:
     occlusion_vel_damping_s: float = 10.0
     reopen_confirm_frames: int = 2
     boundary_confirm_amp_rad: float = math.radians(2.0)
-    # Tracking loss relaxation
+    # Tracking loss & conservative confidence decay
     min_tracking_confidence: float = 0.30
     tracking_loss_relax_delay_ms: float = 1200.0
     tracking_loss_relax_rate_s: float = 0.8
+    occlusion_conf_decay_rate_s: float = 0.35
+    short_occlusion_conf_hold_ms: float = 350.0
+    prolonged_unobserved_conf_decay_rate_s: float = 1.25
+    stall_expressive_release_frames: int = 2
     # Causal open-aperture baseline adaptation
     open_baseline_adapt_rate: float = 0.04
 
@@ -612,7 +631,33 @@ class OcularObservation:
 
 @dataclass(frozen=True)
 class OcularConfidence:
-    """Explicitly separated per-sample confidences and anomaly indicators."""
+    """Explicitly separated per-sample confidences and anomaly indicators.
+
+    Semantics (all confidence values in ``[0.0, 1.0]``):
+      - ``tracking_confidence``: overall single-face landmark and border/pose validity (``0.0``
+        on tracking loss or multi-face failure).
+      - ``*_lid_edge_confidence``: upper/lower eyelid boundary geometry reliability; stays high
+        during clean blinks and smeared-iris frames.
+      - ``*_open_iris_confidence``: reliability of an unoccluded, un-smeared, binocularly
+        conjugate open-iris gaze estimate. Forced to ``0.0`` when pupil is occluded; penalized by
+        ring distortion, RGB blur/flicker, binocular disconjugacy, and conservative uncertainty
+        when unsupervised binocular origin calibration is active (strictly ``< 1.0``).
+      - ``*_occluded_iris_confidence``: positive evidence that eyelids occlude the iris/pupil.
+      - ``iris_texture_flicker``: dimensionless high-frequency exposed-iris temporal instability
+        ratio (``>= 0``), kept separate from lid closure duration.
+      - ``binocular_disconjugacy_rad``: binocular angular mismatch ``hypot(v_disp, vg_excess)``
+        in radians evaluated after applying the active anatomical/calibrated eyeball origin.
+      - ``gaze_observation_accepted``: ``True`` iff the controller ingested an open-iris gaze
+        measurement on this sample.
+      - ``lid_control_confidence``: confidence in emitted corrected eyelid controls (``0.0``
+        before any valid lid observation unless an explicit closure directive is active; decays
+        toward ``0.0`` during prolonged lid tracking loss).
+      - ``gaze_control_confidence``: confidence in emitted corrected binocular gaze controls
+        (``0.0`` before the first accepted gaze observation unless an explicit fixation directive
+        is active; uses conservative binocular ``min`` or monocular ``0.65x`` scaling when
+        accepted; decays gently during short blinks and steadily toward ``0.0`` with no
+        artificial floor during prolonged occlusion, persistent smear, or tracking loss).
+    """
 
     tracking_confidence: float
     left_lid_edge_confidence: float

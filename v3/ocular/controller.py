@@ -156,6 +156,7 @@ class OcularController:
         self._fired_blink_directive_ids: set[str] = set()
 
         # Eyelid physical state
+        self._lid_initialized: bool = False
         self._left_closure: float = 0.0
         self._right_closure: float = 0.0
         self._left_closure_vel: float = 0.0
@@ -165,6 +166,7 @@ class OcularController:
         self._lid_phase_elapsed_ms: float = 0.0
         self._closed_dwell_ms: float = 0.0
         self._expressive_fade_ms: float = 0.0
+        self._expressive_streak: int = 0
         self._blink_peak_target: float = 0.96
         self._stall_suppressed: bool = False
         self._stall_refractory_ms: float = 0.0
@@ -198,8 +200,11 @@ class OcularController:
         self._prev_obs_gaze: tuple[float, float] | None = None
         self._pursuit_streak: int = 0
         self._tracking_loss_ms: float = 0.0
-        self._last_lid_ctrl_conf: float = 1.0
-        self._last_gaze_ctrl_conf: float = 1.0
+        self._gaze_unobserved_ms: float = 0.0
+        self._last_gaze_obs_conf: float = 0.0
+        self._gaze_occluded_by_lid: bool = False
+        self._last_lid_ctrl_conf: float = 0.0
+        self._last_gaze_ctrl_conf: float = 0.0
 
     @property
     def active_epoch(self) -> int:
@@ -493,7 +498,9 @@ class OcularController:
             )
             corrected = self._build_corrected_controls(
                 stall_corrected=False,
-                gaze_held_through_occlusion=(self._gaze_phase == GazePhase.OCCLUDED_HOLD),
+                gaze_held_through_occlusion=(
+                    self._gaze_initialized and self._gaze_phase == GazePhase.OCCLUDED_HOLD
+                ),
             )
             return OcularSample(
                 schema_version=OCULAR_SCHEMA_VERSION,
@@ -544,6 +551,10 @@ class OcularController:
                 self._pending_saccade = None
                 self._saccade_active = False
                 self._gaze_initialized = False
+                self._gaze_unobserved_ms = 0.0
+                self._last_gaze_obs_conf = 0.0
+                self._last_gaze_ctrl_conf = 0.0
+                self._expressive_streak = 0
                 self._pursuit_streak = 0
         else:
             dt_samples = max(1, obs.center_sample_48k - self._last_center_sample_48k)
@@ -601,25 +612,68 @@ class OcularController:
             fix_dir=fix_dir,
         )
 
-        # ---- 3. Separate confidence accounting ----
+        # ---- 3. Separate conservative confidence accounting ----
+        if lid_valid or closure_dir is not None:
+            self._lid_initialized = True
         open_iris_conf = 0.5 * (le.open_iris_confidence + re.open_iris_confidence)
         occ_iris_conf = 0.5 * (le.occluded_iris_confidence + re.occluded_iris_confidence)
+
         if closure_dir is not None:
             lid_ctrl_conf = 1.0
         elif lid_valid:
             lid_ctrl_conf = clamp(0.85 * lid_edge_conf + 0.15 * obs.tracking_confidence, 0.0, 1.0)
+        elif not self._lid_initialized:
+            lid_ctrl_conf = 0.0
         else:
-            lid_ctrl_conf = clamp(self._last_lid_ctrl_conf * math.exp(-0.8 * dt_s), 0.15, 1.0)
+            lid_ctrl_conf = clamp(
+                self._last_lid_ctrl_conf
+                * math.exp(-cfg.prolonged_unobserved_conf_decay_rate_s * dt_s),
+                0.0,
+                1.0,
+            )
 
         if fix_dir is not None:
             gaze_ctrl_conf = 1.0
-        elif gaze_accepted:
-            gaze_ctrl_conf = clamp(max(le.open_iris_confidence, re.open_iris_confidence), 0.0, 1.0)
-        elif gaze_held:
-            # High confidence retained while carrying known fixation through short blink occlusion
-            gaze_ctrl_conf = clamp(self._last_gaze_ctrl_conf * math.exp(-0.35 * dt_s), 0.30, 1.0)
+            self._gaze_unobserved_ms = 0.0
+        elif not self._gaze_initialized:
+            # Ungrounded default prior before any gaze observation has ever been accepted
+            gaze_ctrl_conf = 0.0
+            self._gaze_unobserved_ms += dt_ms
+        elif gaze_accepted and not gaze_held:
+            self._gaze_unobserved_ms = 0.0
+            gaze_ctrl_conf = clamp(self._last_gaze_obs_conf, 0.0, 1.0)
+        elif gaze_accepted and gaze_held:
+            # Reopening confirmation frame: combine conservative hold decay with new observation
+            decayed = self._last_gaze_ctrl_conf * math.exp(-cfg.occlusion_conf_decay_rate_s * dt_s)
+            gaze_ctrl_conf = clamp(
+                min(decayed, self._last_gaze_obs_conf)
+                if self._last_gaze_obs_conf > 0.0
+                else decayed,
+                0.0,
+                1.0,
+            )
         else:
-            gaze_ctrl_conf = clamp(self._last_gaze_ctrl_conf * math.exp(-0.9 * dt_s), 0.10, 1.0)
+            self._gaze_unobserved_ms += dt_ms
+            if (
+                gaze_held
+                and self._gaze_occluded_by_lid
+                and self._gaze_unobserved_ms <= cfg.short_occlusion_conf_hold_ms
+            ):
+                # Short physiological blink occlusion carries known fixation with gentle decay
+                gaze_ctrl_conf = clamp(
+                    self._last_gaze_ctrl_conf * math.exp(-cfg.occlusion_conf_decay_rate_s * dt_s),
+                    0.0,
+                    1.0,
+                )
+            else:
+                # Prolonged occlusion, persistent open-eye smear/rejection, or tracking loss
+                # decays steadily toward 0.0 with no artificial floor.
+                gaze_ctrl_conf = clamp(
+                    self._last_gaze_ctrl_conf
+                    * math.exp(-cfg.prolonged_unobserved_conf_decay_rate_s * dt_s),
+                    0.0,
+                    1.0,
+                )
 
         self._last_lid_ctrl_conf = lid_ctrl_conf
         self._last_gaze_ctrl_conf = gaze_ctrl_conf
@@ -839,13 +893,19 @@ class OcularController:
 
         # Case C: Valid observed lids
         is_expressive = obs.expressive_closure_score >= cfg.expressive_closure_threshold
+        if is_expressive:
+            self._expressive_streak += 1
+        else:
+            self._expressive_streak = 0
+        sustained_expressive = self._expressive_streak >= max(1, cfg.stall_expressive_release_frames)
         asym = clamp(raw_l - raw_r, -0.10, 0.10)
 
-        # Release stall suppression once the raw stream genuinely recovers to open or turns expressive
+        # Release stall suppression once the raw stream genuinely recovers to open or shows
+        # sustained expressive periocular co-activation (preventing 1-frame noise re-closures).
         if self._stall_suppressed:
             if raw_mean <= cfg.stall_release_closure:
                 self._stall_suppressed = False
-            elif is_expressive and raw_mean >= cfg.near_closed_closure:
+            elif sustained_expressive and raw_mean >= cfg.near_closed_closure:
                 self._stall_suppressed = False
             elif (
                 self._stall_refractory_ms <= 0.0
@@ -976,11 +1036,23 @@ class OcularController:
 
         if self._lid_phase == LidPhase.CLOSED:
             self._closed_dwell_ms += dt_ms
-            if is_expressive:
+            raw_reopening = (
+                raw_mean < cfg.near_closed_closure - 0.10
+                or (raw_mean < cfg.near_closed_closure and raw_vel < -1.5)
+                or (raw_vel <= -2.5 and raw_mean < 0.88)
+            )
+            if sustained_expressive and not raw_reopening:
                 self._expressive_fade_ms = 0.0
                 self._set_lid_phase(
                     LidPhase.SUSTAINED_EXPRESSIVE,
                     classification=ClosureClassification.OBSERVED_EXPRESSIVE,
+                )
+            elif raw_reopening:
+                # Check natural active reopening BEFORE false-stall timeout so normal ~160 ms
+                # spontaneous blinks already opening on the final tick are never branded stalls.
+                self._set_lid_phase(
+                    LidPhase.REOPENING,
+                    classification=ClosureClassification.SPONTANEOUS_BLINK,
                 )
             elif self._closed_dwell_ms > cfg.max_spontaneous_closed_dwell_ms:
                 # Non-expressive prolonged near-closure -> false stall recovery
@@ -989,11 +1061,6 @@ class OcularController:
                 self._set_lid_phase(
                     LidPhase.STALL_RECOVERY,
                     classification=ClosureClassification.FALSE_STALL,
-                )
-            elif raw_mean < cfg.near_closed_closure - 0.12 and raw_vel < -1.0:
-                self._set_lid_phase(
-                    LidPhase.REOPENING,
-                    classification=ClosureClassification.SPONTANEOUS_BLINK,
                 )
             else:
                 tgt = clamp(max(0.92, raw_mean), 0.90, 1.0)
@@ -1173,6 +1240,8 @@ class OcularController:
             self._pending_saccade = None
             self._prev_obs_gaze = None
             self._pursuit_streak = 0
+            self._gaze_occluded_by_lid = False
+            self._last_gaze_obs_conf = 0.0
             if self._saccade_active:
                 self._advance_saccade(dt_ms)
             else:
@@ -1190,7 +1259,7 @@ class OcularController:
                     self._version_pitch = self._fixation_pitch
                     self._vergence = self._fixation_vergence
             self._gaze_phase = GazePhase.TRACKING_LOSS
-            return False, True
+            return False, self._gaze_initialized
 
         self._tracking_loss_ms = 0.0
 
@@ -1237,11 +1306,26 @@ class OcularController:
         )
 
         if lid_occluding or raw_pre_blink or (not l_ok and not r_ok):
-            # OCCLUDED HOLD: NEVER ingest iris measurements from occluded/smeared pupils!
+            # OCCLUDED HOLD / UNOBSERVED REJECTION: NEVER ingest iris estimates from occluded/smeared pupils!
             self._reopen_confirm_count = 0
             self._pending_saccade = None
             self._prev_obs_gaze = None
             self._pursuit_streak = 0
+            self._last_gaze_obs_conf = 0.0
+            self._gaze_occluded_by_lid = bool(
+                lid_occluding or raw_pre_blink or le.iris_occluded or re.iris_occluded
+            )
+            if not self._gaze_initialized:
+                # Prior has never been anchored to an accepted observation yet
+                self._version_yaw_vel = 0.0
+                self._version_pitch_vel = 0.0
+                self._vergence_vel = 0.0
+                self._gaze_phase = (
+                    GazePhase.OCCLUDED_HOLD
+                    if self._gaze_occluded_by_lid
+                    else GazePhase.TRACKING_LOSS
+                )
+                return False, False
             if self._saccade_active:
                 self._advance_saccade(dt_ms)
             else:
@@ -1257,6 +1341,7 @@ class OcularController:
             return False, True
 
         # Clean, unoccluded, un-smeared open-iris observation
+        self._gaze_occluded_by_lid = False
         both_ok = l_ok and r_ok
         if both_ok:
             assert le.gaze_yaw_rad is not None and re.gaze_yaw_rad is not None
@@ -1279,6 +1364,7 @@ class OcularController:
             obs_vp = re.gaze_pitch_rad
             obs_vg = self._vergence
             obs_conf = 0.65 * re.open_iris_confidence
+        self._last_gaze_obs_conf = obs_conf
 
         obs_vy = clamp(obs_vy, -g.max_gaze_yaw_rad, g.max_gaze_yaw_rad)
         obs_vp = clamp(obs_vp, -g.max_gaze_pitch_rad, g.max_gaze_pitch_rad)
@@ -1525,7 +1611,9 @@ class OcularController:
             right_eye_rot_6d=sol.right_eye_rot_6d,
             gaze_phase=self._gaze_phase,
             saccade_active=self._saccade_active,
-            gaze_held_through_occlusion=(self._gaze_phase == GazePhase.OCCLUDED_HOLD),
+            gaze_held_through_occlusion=(
+                self._gaze_initialized and self._gaze_phase == GazePhase.OCCLUDED_HOLD
+            ),
         )
 
     def process_sequence(

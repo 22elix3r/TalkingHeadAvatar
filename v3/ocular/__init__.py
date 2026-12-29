@@ -48,6 +48,7 @@ from .geometry import (
     BinocularSolution,
     distance_to_vergence_rad,
     eye_centers_head_m,
+    eyeball_origin_head_m,
     forward_project_iris_offset_cam_m,
     gaze_angles_to_rot_6d,
     gaze_angles_to_rotation_matrix,
@@ -63,6 +64,7 @@ from .geometry import (
     vergence_to_distance_m,
 )
 from .observer import (
+    BinocularCalibrationState,
     LandmarkDetector,
     OcularObserver,
     PinnedFaceLandmarker,
@@ -73,6 +75,7 @@ from .observer import (
 from .resampler import StreamingResampler25To30, resample_track_25_to_30
 
 __all__ = [
+    "BinocularCalibrationState",
     "BinocularSolution",
     "ClosureClassification",
     "ControllerConfig",
@@ -114,6 +117,7 @@ __all__ = [
     "export_ocular_bundle",
     "export_pro_take",
     "eye_centers_head_m",
+    "eyeball_origin_head_m",
     "forward_project_iris_offset_cam_m",
     "gaze_angles_to_rot_6d",
     "gaze_angles_to_rotation_matrix",

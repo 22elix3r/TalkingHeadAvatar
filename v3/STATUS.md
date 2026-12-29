@@ -15,6 +15,22 @@ All six takes completed with validated 25 Hz events. The warm greeting at 720 sq
 - Separately ran `python3 -m v3.eye_surface correct --input v3/artifacts/flashhead/b_77_512/take.mp4 --output v3/artifacts/eye_surface/b_77_512_analytic/corrected.mp4 --out-dir v3/artifacts/eye_surface/b_77_512_analytic --mode analytic --dump-frames 59-75,250-255`. This altered 260/307 frames, with zero changed pixels outside the eye masks before encoding. Sharper irises at 252–253 came with overly bright reflections and a questionable glint as lids narrowed at 254. The long closure persists. Keep the original as baseline.
 - `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python3 -m pytest v3/tests/{ocular,eye_surface,forks,flashhead} -ra` passed 96 tests. Ruff passed on the three new modules and their tests. These checks do not establish visual acceptance.
 
+### B77 recovered gaze and selective repair
+
+Reran the ocular CLI above with output `v3/artifacts/ocular/b_77_512_recovered`. The new controller accepted 222/307 observations, detected two stalls and reduced the longest near-closed run from 680 to 200 ms **in control data only**. The bridge omits eyelid controls and the renderer leaves frames 59–75 closed. Eyelid reconstruction is still needed.
+
+From the repository root, reproduce the external gaze trial with:
+
+```sh
+t=v3/artifacts/flashhead/b_77_512
+o=v3/artifacts/eye_surface/b_77_512_integrated
+mkdir -p "$o"
+python3 -m v3.eye_bridge --input v3/artifacts/ocular/b_77_512_recovered/ocular_25hz.jsonl --run-json "$t/run.json" --output "$o/control.jsonl"
+python3 -m v3.eye_surface correct --input "$t/take.mp4" --output "$o/corrected.mp4" --out-dir "$o" --mode selective --gaze-track "$o/control.jsonl" --external-fallback passthrough_below_threshold --dump-frames 59-75,250-255
+```
+
+External gaze changed 55 frames versus 23 with selective repair alone. No changes outside masks before encoding. Audio hashes matched. Both sharpen 252–253 and leave 254 alone. The extra changes have no demonstrated visual advantage. Keep selective alone as the comparison. Offline focused tests including eye_bridge passed 127 cases. No live or visual gate claimed.
+
 ## Prior setup • audio-driven video
 
 The user rejected the revised FLEX-1 take. Resume with the [video comparison and exact commands](../docs/v3/VIDEO_CEILING.md) after the FlashHead Pro download. The main weights still need a complete digest check. Speech features and an isolated VAE round trip ran on the 4070 Ti SUPER. There is no generated Pro clip or full-model memory measurement yet. Keep the original B comparison and the reference-voice audition separate. The 25 Hz diagnostic path leaves the 30 Hz default intact.

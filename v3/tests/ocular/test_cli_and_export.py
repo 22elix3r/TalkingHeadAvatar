@@ -7,6 +7,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 
 from v3.eval.schema import read_jsonl as read_r0_jsonl, validate_trace_events
 from v3.ocular.cli import main as cli_main
@@ -295,3 +296,167 @@ def test_end_to_end_observer_controller_resampler_blocks_pre_blink_smeared_iris(
     for s in s30:
         assert abs(math.degrees(s.corrected.version_yaw_rad) - 4.0) < 0.25
         assert abs(math.degrees(s.corrected.version_pitch_rad) - (-1.0)) < 0.25
+
+
+def test_b_seed77_synthetic_failure_modes_end_to_end_calibration_stalls_and_saccades(
+    tmp_path: Path,
+) -> None:
+    """End-to-end synthetic regression mirroring all b_77_512 failure modes without real media."""
+    import math
+    from v3.ocular.contracts import ClosureClassification, HeadPoseV3, LidPhase
+    from v3.ocular.export import export_ocular_bundle
+
+    observer = OcularObserver()
+    neutral_bs = {
+        "eyeSquintLeft": 0.28,
+        "eyeSquintRight": 0.28,
+        "cheekSquintLeft": 0.04,
+        "cheekSquintRight": 0.04,
+        "browDownLeft": 0.20,
+        "browDownRight": 0.20,
+        "browInnerUp": 0.15,
+        "eyeBlinkLeft": 0.03,
+        "eyeBlinkRight": 0.03,
+    }
+    plain_blink_bs = dict(
+        neutral_bs,
+        eyeSquintLeft=0.78,
+        eyeSquintRight=0.78,
+        eyeBlinkLeft=0.95,
+        eyeBlinkRight=0.95,
+    )
+
+    # 96-frame (3.84 s) synthetic 25 Hz take with persistent +2.0 mm caruncle origin bias (~0.21 rad mismatch):
+    # - frames  0..11: open neutral fixation at +2.0 deg yaw (0..3 warmup, 4..11 calibrated!)
+    # - frames 12..15: normal 160 ms spontaneous blink with passive MediaPipe eyeSquint=0.78
+    # - frames 20..36: 680 ms flat stall with passive eyeSquint=0.78 + spurious lone brow furrow (MUST stall-recover!)
+    # - frames 42..50: clean +9 deg conjugate saccade from +2 deg to +11 deg (MUST fire saccade!)
+    # - frames 56..57: group-boundary smeared iris glitch at frame 56 (2*28) right before blink 58..61
+    # - frames 66..78: genuine Duchenne cheek-squint sustained closure (MUST stay protected!)
+    # - frames 82..91: open neutral raw eyes under explicit directed sustained closure (MUST stay protected!)
+    observations = []
+    for i in range(96):
+        ap = 0.104
+        yaw = 2.0 if i < 42 else 11.0
+        pitch = -4.0
+        bs = dict(neutral_bs)
+        cheek_lift = 0.0
+        lower_lift = 0.0
+        brow_drop = 0.0
+        ring_sx, ring_sy = 1.0, 1.0
+        blur_k = 0
+
+        if 12 <= i <= 15:
+            ap = 0.008 if i in (12, 13, 14) else 0.060
+            bs = dict(plain_blink_bs)
+        elif 20 <= i <= 36:
+            ap = 0.006
+            brow_drop = 0.035  # spurious lone furrow during flat 680 ms stall
+            bs = dict(plain_blink_bs, browDownLeft=0.72, browDownRight=0.72)
+        elif i in (56, 57):
+            # Pre-blink group-boundary smear with distorted ring & wild deflection
+            yaw = -14.0
+            ring_sx, ring_sy = 1.75, 0.45
+            blur_k = 13
+        elif 58 <= i <= 61:
+            ap = 0.008 if i < 61 else 0.062
+            bs = dict(plain_blink_bs)
+        elif 66 <= i <= 78:
+            ap = 0.010
+            cheek_lift = 0.042
+            lower_lift = 0.018
+            bs = dict(plain_blink_bs, cheekSquintLeft=0.65, cheekSquintRight=0.65)
+
+        raw = make_synthetic_landmarks(
+            head_pose=HeadPoseV3(yaw_deg=-1.0, pitch_deg=5.0, roll_deg=0.2),
+            left_gaze_yaw_deg=yaw - 2.15,
+            right_gaze_yaw_deg=yaw + 2.15,
+            left_gaze_pitch_deg=pitch,
+            right_gaze_pitch_deg=pitch,
+            left_aperture_norm=ap,
+            right_aperture_norm=ap,
+            iris_ring_scale_x=ring_sx,
+            iris_ring_scale_y=ring_sy,
+            cheek_lift_norm=cheek_lift,
+            lower_lid_lift_norm=lower_lift,
+            brow_drop_norm=brow_drop,
+            origin_x_offset_m=0.0020,
+            blendshapes=bs,
+        )
+        rgb = _render_synthetic_eye_rgb(raw, blur_ksize=blur_k)
+        observations.append(
+            observer.observe(
+                raw,
+                frame_index=i,
+                first_sample_48k=i * NATIVE_TICK_48K,
+                end_sample_48k=(i + 1) * NATIVE_TICK_48K,
+                group_index=i // 28,
+                group_frame_offset=i % 28,
+                is_group_boundary=(i > 0 and i % 28 == 0),
+                monotonic_ns=(i * NATIVE_TICK_48K * 1_000_000_000) // 48000,
+                rgb_u8=rgb,
+            )
+        )
+
+    directed_beat = OcularDirective(
+        directive_id="quiet_intentional_beat",
+        epoch=0,
+        speech_coupled=False,
+        sustained_closure=True,
+        target_closure=0.95,
+        start_sample_48k=82 * NATIVE_TICK_48K,
+        end_sample_48k=92 * NATIVE_TICK_48K,
+        reason="intentional_pensive_closure",
+    )
+    out_dir = tmp_path / "b77_synth_out"
+    summary = export_ocular_bundle(
+        observations,
+        out_dir,
+        run="synth-b77-regression",
+        session="synth-session",
+        trace_kind="synthetic",
+        directives=[directed_beat],
+    )
+
+    s25 = read_ocular_samples_jsonl(out_dir / "ocular_25hz.jsonl")
+    s30 = read_ocular_samples_jsonl(out_dir / "ocular_30hz.jsonl")
+    assert len(s25) == 96
+    assert len(s30) > 96
+    assert summary["r0_validation"]["events_25hz_ok"] is True
+    assert summary["r0_validation"]["events_30hz_ok"] is True
+
+    # 1. Warmup frames 0..3: rejected with honest 0.0 gaze_control_confidence (NOT 0.986!)
+    for idx in range(4):
+        assert s25[idx].confidence.gaze_observation_accepted is False
+        assert s25[idx].confidence.gaze_control_confidence == 0.0
+        assert s25[idx].raw.left_iris_smeared is False
+
+    # 2. Calibrated open gaze accepted with conservative confidence (< 0.90) & saccades fire!
+    assert summary["gaze_and_iris"]["gaze_observations_accepted_25hz"] >= 32
+    assert summary["gaze_and_iris"]["saccade_count"] >= 1
+    assert summary["gaze_and_iris"]["peak_corrected_gaze_vel_deg_s"] > 80.0
+    assert 0.55 <= s25[8].confidence.gaze_control_confidence <= 0.88
+    assert math.degrees(s25[48].corrected.version_yaw_rad) == pytest.approx(11.0, abs=0.5)
+
+    # 3. Group-boundary smeared frames 56..57 rejected without pulling fixation off +11 deg
+    for idx in (56, 57):
+        assert s25[idx].confidence.gaze_observation_accepted is False
+        assert s25[idx].raw.left_iris_smeared is True
+        assert math.degrees(s25[idx].corrected.version_yaw_rad) == pytest.approx(11.0, abs=0.5)
+
+    # 4. Normal 160 ms blink at 12..15 stays SPONTANEOUS_BLINK (not expressive, not stall!)
+    assert s25[13].corrected.closure_classification == ClosureClassification.SPONTANEOUS_BLINK
+    assert not any(s.corrected.stall_corrected for s in s25[12:18])
+
+    # 5. 680 ms flat stall with spurious furrow at 20..36 triggers STALL_RECOVERY (<= 240 ms closed!)
+    assert summary["eyelids_raw_vs_corrected"]["false_stall_events"] == 1
+    assert summary["eyelids_raw_vs_corrected"]["corrected_longest_spontaneous_near_closed_run_ms"] <= 240.0
+    assert any(s.corrected.lid_phase == LidPhase.STALL_RECOVERY for s in s25[20:37])
+
+    # 6. Genuine Duchenne closure (66..78) & explicit directed closure (82..91) remain protected!
+    assert s25[72].corrected.lid_phase == LidPhase.SUSTAINED_EXPRESSIVE
+    assert s25[72].corrected.closure_classification == ClosureClassification.OBSERVED_EXPRESSIVE
+    assert s25[72].corrected.left_lid_closure >= 0.80
+    assert s25[87].corrected.lid_phase == LidPhase.SUSTAINED_EXPRESSIVE
+    assert s25[87].corrected.closure_classification == ClosureClassification.DIRECTED_SUSTAINED
+    assert s25[87].corrected.left_lid_closure >= 0.90

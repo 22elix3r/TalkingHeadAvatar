@@ -231,17 +231,62 @@ def solve_binocular_from_fixation_point(
     return solve_binocular_from_version_vergence(vy, vp, vg, cfg)
 
 
+def eyeball_origin_head_m(
+    cfg: OcularGeometryConfig,
+    *,
+    eye_side: str | None = None,
+    origin_offset_head_m: tuple[float, float, float] = (0.0, 0.0, 0.0),
+) -> np.ndarray:
+    """Return 3D head-local eyeball rotation center relative to the eye's canthus midpoint (m).
+
+    Because the medial canthus (caruncle) sits medially and slightly inferiorly relative to the
+    eyeball center, symmetric anatomical lateral offset ``cfg.eyeball_x_offset_m`` applies with
+    sign ``+1`` on the subject's anatomical left eye (``+X``) and ``-1`` on the subject's
+    anatomical right eye (``-X``). Optional ``origin_offset_head_m`` adds per-eye calibrated
+    head-local offsets ``(dx_m, dy_m, dz_m)`` that rotate rigidly with 3D head pose.
+    """
+    if eye_side is None:
+        x_side = 0.0
+    elif eye_side == "left":
+        x_side = +cfg.eyeball_x_offset_m
+    elif eye_side == "right":
+        x_side = -cfg.eyeball_x_offset_m
+    else:
+        raise OcularContractError(
+            f"eye_side must be 'left', 'right', or None, got {eye_side!r}"
+        )
+    if len(origin_offset_head_m) != 3:
+        raise OcularContractError(
+            f"origin_offset_head_m must be a 3-tuple, got length {len(origin_offset_head_m)}"
+        )
+    ox, oy, oz = (float(v) for v in origin_offset_head_m)
+    if not (math.isfinite(ox) and math.isfinite(oy) and math.isfinite(oz)):
+        raise OcularContractError("origin_offset_head_m must contain finite values")
+    return np.array(
+        [
+            x_side + ox,
+            cfg.eyeball_y_offset_m + oy,
+            -cfg.eyeball_setback_m + oz,
+        ],
+        dtype=np.float64,
+    )
+
+
 def invert_head_local_gaze_from_camera_offset(
     dx_cam_m: float,
     dy_cam_m: float,
     head_rot_h2c: np.ndarray,
     cfg: OcularGeometryConfig,
+    *,
+    eye_side: str | None = None,
+    origin_offset_head_m: tuple[float, float, float] = (0.0, 0.0, 0.0),
 ) -> tuple[float, float, float]:
     """Closed-form inversion from 2D camera-plane iris offset (meters) to head-local gaze angles.
 
     Model: in head-local coordinates relative to the eye's canthus midpoint, the eyeball
-    rotation center sits at ``O_ball = (0, eyeball_y_offset_m, -eyeball_setback_m)`` and
-    the corneal/pupil center sits at ``P_pupil = O_ball + R_ball * g_head`` with ``||g_head|| = 1``.
+    rotation center sits at ``O_ball = eyeball_origin_head_m(cfg, eye_side=...,
+    origin_offset_head_m=...)`` and the corneal/pupil center sits at
+    ``P_pupil = O_ball + R_ball * g_head`` with ``||g_head|| = 1``.
     Given camera-plane projection ``(dx_cam_m, dy_cam_m) = (r0 . P_pupil, r1 . P_pupil)``
     where ``r0, r1, r2`` are the orthonormal rows of ``head_rot_h2c``:
         a = (dx_cam_m - r0 . O_ball) / R_ball
@@ -254,9 +299,8 @@ def invert_head_local_gaze_from_camera_offset(
         drops when the measured iris displacement exceeds physiological eyeball limits.
     """
     rot = nearest_so3(head_rot_h2c)
-    o_ball = np.array(
-        [0.0, cfg.eyeball_y_offset_m, -cfg.eyeball_setback_m],
-        dtype=np.float64,
+    o_ball = eyeball_origin_head_m(
+        cfg, eye_side=eye_side, origin_offset_head_m=origin_offset_head_m
     )
     r0, r1, r2 = rot[0], rot[1], rot[2]
     a_raw = (float(dx_cam_m) - float(np.dot(r0, o_ball))) / cfg.eyeball_radius_m
@@ -292,12 +336,14 @@ def forward_project_iris_offset_cam_m(
     pitch_rad: float,
     head_rot_h2c: np.ndarray,
     cfg: OcularGeometryConfig,
+    *,
+    eye_side: str | None = None,
+    origin_offset_head_m: tuple[float, float, float] = (0.0, 0.0, 0.0),
 ) -> tuple[float, float]:
     """Forward projection counterpart of ``invert_head_local_gaze_from_camera_offset`` (for tests)."""
     rot = nearest_so3(head_rot_h2c)
-    o_ball = np.array(
-        [0.0, cfg.eyeball_y_offset_m, -cfg.eyeball_setback_m],
-        dtype=np.float64,
+    o_ball = eyeball_origin_head_m(
+        cfg, eye_side=eye_side, origin_offset_head_m=origin_offset_head_m
     )
     g_head = gaze_angles_to_unit_vec(yaw_rad, pitch_rad)
     p_pupil_head = o_ball + cfg.eyeball_radius_m * g_head

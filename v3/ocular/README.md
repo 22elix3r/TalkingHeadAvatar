@@ -36,16 +36,38 @@ All conventions align with [v3/character/manifest.json](../character/manifest.js
 
 ## Architecture & Invariants
 
-1. **Head-local gaze inversion (`geometry.py`)**: Uses a closed-form 3D eyeball-sphere inversion (`g_head = a*r0 + b*r1 + c*r2`) from camera-plane iris displacement and head rotation `R_head`, removing head yaw/pitch/roll leakage without hard-coded camera assumptions.
-2. **No iris estimates from occluded pupils (`observer.py`, `contracts.py`)**: When pupil visibility or aperture drops below threshold, `iris_occluded=True`, `open_iris_confidence=0.0`, and raw gaze angles are forced to `None` (enforced by dataclass contract). Smeared iris rings, texture-flicker spikes, and binocular disconjugacy also suppress `open_iris_confidence` without corrupting `lid_edge_confidence`.
-3. **Lid state machine (`controller.py`)**: Separates `OPEN`, `CLOSING`, `CLOSED`, `REOPENING`, `SUSTAINED_EXPRESSIVE`, `STALL_RECOVERY`, and `TRACKING_LOSS_HOLD`.
-   - **False stalls vs. sustained expressive closures**: Unprompted non-expressive near-closures exceeding `max_spontaneous_closed_dwell_ms` (default `160 ms`) transition into smooth `STALL_RECOVERY` reopening and stay stably open until raw recovers (avoiding oscillation and requiring zero hard-coded frame indices). Closures with periocular expressive co-activation (cheek/lower-lid squint or brow engagement) enter `SUSTAINED_EXPRESSIVE`.
-   - **Explicit directed sustained closure**: `OcularDirective(sustained_closure=True, ...)` takes priority and holds closure for its full interval before reopening cleanly.
+1. **Head-local gaze inversion & anatomical origins (`geometry.py`, `observer.py`)**:
+   - Uses a closed-form 3D eyeball-sphere inversion (`g_head = a*r0 + b*r1 + c*r2`) from camera-plane iris displacement and head rotation `R_head`, removing head yaw/pitch/roll leakage without hard-coded camera assumptions.
+   - Each eye's 3D rotation center relative to its inner/outer canthus midpoint is `O_ball = (±eyeball_x_offset_m, eyeball_y_offset_m, -eyeball_setback_m) + origin_offset_head_m`, rotating rigidly with 3D head pose. This accounts for the medial lacrimal caruncle (`362`/`133`), which shifts the naive canthus midpoint medially relative to the true eyeball center.
+   - **Causal robust binocular calibration (`observer.py`)**: When clean, wide-open, low-spread binocular frames exhibit a persistent out-of-range vergence bias or persistent vertical inter-eye asymmetry, a strictly causal median/MAD estimator solves the bounded 3D head-local symmetric lateral (`±x`) and antisymmetric vertical (`∓y`) origin offsets without zeroing conjugate gaze yaw/pitch and without relaxing the strict disconjugacy gates (`5.5°` vertical, `7.0°` vergence). Brief or high-spread disconjugate glitches fail calibration and stay rejected. Explicit frontal-reference calibration is available via `OcularObserver.calibrate_neutral(...)`.
+2. **No iris estimates from occluded pupils & sub-pixel texture cues (`observer.py`, `contracts.py`)**:
+   - When pupil visibility or aperture drops below threshold, `iris_occluded=True`, `open_iris_confidence=0.0`, and raw gaze angles are forced to `None` (enforced by dataclass contract).
+   - Temporal iris texture flicker uses floating-point-centered bilinear sub-pixel ROI alignment inside the exposed iris disk with per-eye causal histories so sub-pixel landmark motion across integer pixel boundaries does not create false smear spikes. Smeared iris rings, blur, texture-flicker spikes, and binocular disconjugacy suppress `open_iris_confidence` without corrupting `lid_edge_confidence`.
+3. **Lid state machine & periocular co-activation (`observer.py`, `controller.py`)**:
+   - Separates `OPEN`, `CLOSING`, `CLOSED`, `REOPENING`, `SUSTAINED_EXPRESSIVE`, `STALL_RECOVERY`, and `TRACKING_LOSS_HOLD`.
+   - Open-aperture and periocular neutral baselines are decoupled from `open_iris_confidence` and use drift-resistant causal rolling medians (gated against absorbing active expressions) with roll-invariant head-up projection and pitch foreshortening compensation.
+   - MediaPipe blendshapes subtract resting baselines and decouple passive blink `eyeSquint` co-activation from genuine `cheekSquint` (AU6) orbital elevation; speech-time eyebrow raises (`browInnerUp`) and lone spurious brow furrows without cheek/lower-lid co-activation stay below `expressive_closure_threshold` so they cannot mask flat stalls.
+   - **False stalls vs. normal blinks & intentional closures**: Natural active blink reopening is checked before the spontaneous closed-dwell timeout (`max_spontaneous_closed_dwell_ms`, default `160 ms`) so normal blinks finish cleanly as `SPONTANEOUS_BLINK`, while flat non-expressive stalls transition into smooth `STALL_RECOVERY` reopening and stay stably open until raw recovers (requiring consecutive expressive confirmation before releasing stall suppression). Genuine Duchenne/wince co-activation enters `SUSTAINED_EXPRESSIVE`; explicit `OcularDirective(sustained_closure=True, ...)` always takes priority and protects quiet intentional closed-eye beats for their full interval.
 4. **Anti-smearing binocular gaze (`controller.py`)**: Uses a state-gated fixation deadband, velocity-carrying `SMOOTH_PURSUIT`, and main-sequence minimum-jerk `SACCADE` arcs instead of a low-pass filter. During `OCCLUDED_HOLD` (blinks, pre-blink narrowing, or smeared-iris frames), no iris measurements are ingested and the shared 3D fixation target survives occlusion intact.
 5. **Group continuity & epoch-fenced speech cancellation (`controller.py`)**:
    - Physical lid and gaze state carries continuously across 28-frame Pro group boundaries and across `cancel_speech(new_epoch, cutoff_sample_48k=...)`.
    - Speech cancellation immediately drops `speech_coupled=True` directives and rejects stale-epoch observations (`outcome="rejected_stale_epoch"`) without mutating state, resetting an active blink, or dropping non-speech (`speech_coupled=False`) listener directives.
 6. **Exact 25 Hz → 30 Hz resampling (`resampler.py`)**: Evaluates bounded C1 cubic Hermite trajectories (Fritsch-Carlson slope limiting, zero overshoot) on exact 1,600-sample 48 kHz ticks, recomputes exact 3D binocular fixation and 6D eye rotations at every 30 Hz frame, never duplicates frames, never interpolates across explicit `discontinuity=True` boundaries, and never fabricates raw gaze across occluded brackets.
+
+---
+
+## Confidence Semantics
+
+All confidence fields live in `[0.0, 1.0]` and preserve exact JSONL schema v1 compatibility:
+
+| Field | Semantics & Conservative Guarantees |
+| --- | --- |
+| `tracking_confidence` | Single-face landmark detection, border margin, and head-yaw visibility validity (`0.0` on missing/multi-face tracking loss). |
+| `lid_edge_confidence` (and `left_`/`right_`) | Upper/lower lid boundary geometry validity. Stays high during clean blinks and smeared-iris frames; decoupled from iris quality. |
+| `open_iris_confidence` (and `left_`/`right_`) | Reliability of an unoccluded, un-smeared, binocularly conjugate open-iris gaze measurement. Forced to `0.0` whenever `iris_occluded=True`. Penalized by iris-ring distortion, RGB blur/flicker, and binocular disconjugacy. When unsupervised causal origin calibration is active, conservatively multiplied by `calibration_confidence <= 0.88` (strictly `< 1.0`) based on sample count, robust MAD spread, and offset size. |
+| `occluded_iris_confidence` (and `left_`/`right_`) | Positive evidence that eyelids occlude the pupil/iris (rises smoothly as pupil visibility or aperture drops). |
+| `lid_control_confidence` | Confidence in emitted corrected eyelid controls. Equals `0.0` prior to any valid lid observation unless an explicit closure directive is active (`1.0`); tracks weighted `lid_edge_confidence` / `tracking_confidence` when valid; decays smoothly toward `0.0` with no artificial floor during prolonged lid tracking loss. |
+| `gaze_control_confidence` | Confidence in emitted corrected binocular gaze controls. Equals `0.0` before the first accepted gaze observation unless an explicit fixation directive is active (`1.0`) — an ungrounded default prior never reports high confidence. On accepted binocular frames, uses the conservative `min(left, right)` open-iris confidence (`0.65x` on monocular fallback). During short physiological blink occlusion (`<= 350 ms`), decays gently while carrying the acquired fixation; during prolonged occlusion, persistent open-eye smear/disconjugacy rejection, or tracking loss, decays steadily toward `0.0` with no artificial floor. |
 
 ---
 
@@ -133,6 +155,7 @@ ruff check v3/ocular v3/tests/ocular
 ## Limitations
 
 - Emits typed control tracks and R0 pose events only; renders no pixels, eyeball textures, or 3D meshes.
-- Head-local gaze inversion assumes a spherical adult eyeball (`R = 12 mm`, setback `4 mm`, canonical outer-canthus span `91.2 mm`). Individual anatomy differences can create small constant gaze offsets unless calibrated on a neutral open-eye reference frame.
-- Expressive-closure discrimination uses periocular landmark and optional bilateral blendshape cues; quiet intentional closed-eye beats with completely neutral brow/cheeks require an explicit `OcularDirective(sustained_closure=True)`.
+- Head-local gaze inversion assumes a spherical adult eyeball (`R = 12 mm`, setback `4 mm`, canonical outer-canthus span `91.2 mm`).
+- Unsupervised causal binocular calibration resolves gaze-invariant symmetric lateral (vergence) and antisymmetric vertical origin offsets using a nominal conversational fixation distance prior (`default_fixation_distance_m = 0.85 m`) and requires `min_calibration_frames` (default `5`) clean open warmup frames during which uncalibrated bias frames stay conservatively rejected with `gaze_control_confidence = 0.0`. Common conjugate vertical pitch bias (e.g., eyeball-to-canthus superior offset `eyeball_y_offset_m`) and common horizontal version bias cannot be uniquely separated from genuine sustained upward/sideways gaze without an explicit neutral-target calibration frame (`OcularObserver.calibrate_neutral(...)`) or explicit `OcularGeometryConfig` offsets.
+- Expressive-closure discrimination uses periocular landmark and baselined/blink-decoupled bilateral blendshape cues; quiet intentional closed-eye beats with completely neutral brow/cheeks require an explicit `OcularDirective(sustained_closure=True)`.
 - Offline Pro take extraction qualifies track cleanliness only; visual realism, live latency, and browser playout remain separate gates owned outside this package.

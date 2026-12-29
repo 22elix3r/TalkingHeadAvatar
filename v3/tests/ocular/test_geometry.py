@@ -12,6 +12,7 @@ from v3.ocular.contracts import HeadPoseV3, OcularContractError, OcularGeometryC
 from v3.ocular.geometry import (
     distance_to_vergence_rad,
     eye_centers_head_m,
+    eyeball_origin_head_m,
     forward_project_iris_offset_cam_m,
     gaze_angles_to_rot_6d,
     gaze_angles_to_rotation_matrix,
@@ -174,3 +175,51 @@ def test_geometry_rejects_wall_eyed_and_behind_head_fixation() -> None:
     # Check scipy rotation compatibility sanity
     m_z = Rotation.from_euler("xyz", [0.0, 0.0, -5.0], degrees=True).as_matrix()
     assert head_pose_v3_from_mediapipe_matrix(m_z).roll_deg == pytest.approx(5.0, abs=1e-6)
+
+
+@pytest.mark.parametrize("eye_side", ["left", "right"])
+@pytest.mark.parametrize(
+    ("head_yaw", "head_pitch", "head_roll"),
+    [
+        (0.0, 0.0, 0.0),
+        (-7.5, 5.5, 2.5),
+        (11.0, -4.0, -4.5),
+    ],
+)
+def test_anatomical_eyeball_origin_offsets_roundtrip_under_3d_head_rotation(
+    eye_side: str,
+    head_yaw: float,
+    head_pitch: float,
+    head_roll: float,
+) -> None:
+    cfg = OcularGeometryConfig(
+        eyeball_x_offset_m=0.0018,
+        eyeball_y_offset_m=0.0021,
+        eyeball_setback_m=0.0040,
+    )
+    o_left = eyeball_origin_head_m(cfg, eye_side="left")
+    o_right = eyeball_origin_head_m(cfg, eye_side="right")
+    assert o_left[0] == pytest.approx(+0.0018)
+    assert o_right[0] == pytest.approx(-0.0018)
+    assert o_left[1] == pytest.approx(+0.0021)
+    assert o_right[1] == pytest.approx(+0.0021)
+    assert o_left[2] == pytest.approx(-0.0040)
+
+    extra = (0.0004, -0.0003, 0.0) if eye_side == "left" else (-0.0004, 0.0003, 0.0)
+    pose = HeadPoseV3(yaw_deg=head_yaw, pitch_deg=head_pitch, roll_deg=head_roll)
+    rot = head_rotation_matrix_from_v3_pose(pose)
+    gt_y = math.radians(7.5 if eye_side == "left" else 11.5)
+    gt_p = math.radians(-6.0)
+
+    dx_m, dy_m = forward_project_iris_offset_cam_m(
+        gt_y, gt_p, rot, cfg, eye_side=eye_side, origin_offset_head_m=extra
+    )
+    rec_y, rec_p, plaus = invert_head_local_gaze_from_camera_offset(
+        dx_m, dy_m, rot, cfg, eye_side=eye_side, origin_offset_head_m=extra
+    )
+    assert plaus == pytest.approx(1.0, abs=1e-6)
+    assert rec_y == pytest.approx(gt_y, abs=1e-6)
+    assert rec_p == pytest.approx(gt_p, abs=1e-6)
+
+    with pytest.raises(OcularContractError):
+        eyeball_origin_head_m(cfg, eye_side="center")
