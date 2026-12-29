@@ -2,6 +2,21 @@
 
 **Next milestone — prove the shot with one approved fictional adult.** A causal speech driver, real speech worker, portrait renderer, session coordinator and local browser client exist. Combined production misses the frame budget. Browser presentation, microphone conversation and interruption at the speakers remain unverified. The [V3 plan](../V3_ONE_AVATAR_PLAN.md) and [trial protocol](../docs/v3/TRIALS.md) define the exit criteria.
 
+## Matched speech replay • producer only
+
+One local paired run at 54ea5cf plus the partial live_bench instrumentation. The CLI, consumer simulation and benchmark tests remain unfinished. Under the GPU lock, system Python, offline, default renderer and default technical speech worker with no workaround. Same setup and scenario as paired01. Wrapped real motion and rendering with InstrumentedMotion and InstrumentedRenderer. Ran fresh speech with InstrumentedVoice then MatchedPcmReplayVoice in a second Session after unloading speech. Concatenated valid PCM bytes matched exactly per speech turn (128000 and 276480 bytes). Different startup silence, motion histories and run order can affect the comparison. Immediate acknowledgments, no browser. Throughput uses first to last valid speech packet. Stage p95 values in ms use the same valid packet indices and are not additive.
+
+| Turn | Condition | fps | Motion | Model | Compose | JPEG | Tick |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Interrupted | Live | 17.75 | 1.06 | 51.06 | 17.61 | 1.76 | 67.60 |
+| Interrupted | Replay | 29.99 | 1.36 | 25.43 | 1.56 | 1.73 | 30.42 |
+| Replacement | Live | 22.76 | 1.07 | 50.57 | 17.58 | 1.80 | 67.57 |
+| Replacement | Replay | 30.01 | 0.99 | 25.50 | 1.73 | 1.74 | 30.17 |
+
+Local evidence in `v3/artifacts/live_bench/paired02/{live,replay}`. R0 validation passed 422 live and 404 replay events. Desktop memory sampled every 100 ms peaked at 8220 MiB live and 2071 MiB replay. The 25 ms goal is missed even on replay. InstrumentedVoice iterator wait intervals do not establish kernel execution. Profile GPU scheduling and synchronization before assigning the compose tail to a kernel. Next compare an optimized renderer alone and with speech under a fixed playback deadline.
+
+Browser follow-up at 54ea5cf rejected late PTS 0 after presenting 1600 in the Node reproduction below. 64 browser/session CPU tests passed, including 10 Node cases. Browser host playback and partial decode failures at high output latency remain open.
+
 ## First combined live producer test • below target
 
 System Python on RTX 4070 Ti SUPER, driver 580.178.04, offline under the GPU lock. Base d421221 plus live_motion. Explicit cuda:0, default compile, preserved R2 venv Python path via in-memory override, technical dots voice, seed 42. Used actual Session, Voice, Motion and Renderer with immediate local consumer acknowledgments. One run. Start 31.60 s. Pulled 30 listening ticks, interrupted after 40 speech packets, listened 18 ticks, spoke again until EOF plus 20 ticks. All 205 JPEG packets distinct with contiguous epoch-local PTS. The first valid speech packets arrived at 367 and 338 ms after speak. This includes no browser or audible onset measurement.
