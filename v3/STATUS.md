@@ -14,6 +14,12 @@ System python3 with torch 2.10.0+cu128 on the 4070 Ti SUPER, GPU lock, `V3_LIVE_
 
 Isolated GPU under `flock v3/.gpu.lock`, default dots technical synthetic voice, one warmup and two utterances. Startup 28.62 s. First turn delivered PCM at 151 ms and was cancelled after three packets. Consumer iterator ended before the replacement turn. That turn yielded first PCM at 233 ms and delivered 2.40 s in 16 packets over 1.417 s to EOF. Single observation, no browser or rendering, no acoustic cutoff or character voice claim.
 
+### Browser transport checkpoint
+
+62 tests passed with `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python3 -m pytest v3/tests/live_browser v3/tests/live_session -ra`. The included Node suite passed 6 checks. A separate loopback WebSocket probe used the real Session with test voice, motion and renderer. Received and acknowledged 12 sequential packets per epoch for start, speak, interrupt and replacement speech. The interrupt epoch contained only listening silence. No browser or GPU in this check.
+
+Additional Node probe reproduced same-epoch presentation reversal. With audio playedSample 3300 and lastPlayedTickPts 1600, deliver decoded frames in order 1600 then 0, calling selectFrameForRender after each. Both were selected in that order. Reject late decodes at or before the last presented timestamp within the same epoch before accepting visual playback.
+
 ## Current R1 • six offline Pro takes
 
 The Pro digest passed. See [branch experiments and eye review](../docs/v3/BRANCHED_PERFORMANCE.md) and the [reproduction commands](../docs/v3/VIDEO_CEILING.md). The user prefers the overall appearance of B seed 77 to the previous approach and flags temporal eye instability. Inspect frames 59–75 and 252–253 of `v3/artifacts/flashhead/b_77_512/take.mp4`. The next test must demonstrate selective repair and reliable gaze measurements before integration. No accepted visual or live gate.

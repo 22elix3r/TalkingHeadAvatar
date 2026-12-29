@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Local Avatar Call</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <main class="call-shell" aria-label="Local avatar call">
+    <section class="stage-wrap" aria-label="Avatar video stage">
+      <div class="stage-frame">
+        <canvas
+          id="avatar-canvas"
+          class="avatar-canvas"
+          width="1280"
+          height="720"
+          role="img"
+          aria-label="Full-shot AI avatar video feed"
+        ></canvas>
+
+        <div class="badge-bar">
+          <span class="research-badge" aria-label="AI research disclosure">
+            AI research preview
+          </span>
+          <span id="live-pill" class="live-pill" data-state="idle">
+            <span id="live-dot" class="live-dot" aria-hidden="true"></span>
+            <span id="live-text">Idle</span>
+          </span>
+        </div>
+
+        <div id="stage-overlay" class="stage-overlay">
+          <div class="overlay-card">
+            <h1 id="overlay-title" class="overlay-title">Ready for local call</h1>
+            <p id="overlay-body" class="overlay-body">
+              Press Start call to initialize local audio playout and connect to the loopback session.
+            </p>
+            <button id="overlay-start-btn" type="button" class="btn btn-primary">
+              Start call
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div id="error-banner" class="error-banner" role="alert" hidden>
+        <span id="error-message" class="error-message"></span>
+        <div class="error-actions">
+          <button id="error-retry-btn" type="button" class="btn btn-subtle btn-sm">
+            Retry
+          </button>
+          <button
+            id="error-dismiss-btn"
+            type="button"
+            class="btn btn-ghost btn-sm"
+            aria-label="Dismiss error"
+          >
+            Dismiss
+          </button>
+        </div>
+      </div>
+
+      <aside
+        id="diagnostics-drawer"
+        class="diagnostics-drawer"
+        aria-label="Playback diagnostics"
+        hidden
+      >
+        <div class="diagnostics-header">
+          <h2 class="diagnostics-title">Playout diagnostics</h2>
+          <span class="diagnostics-note">
+            Browser scheduling only — acoustic &amp; optical latency require external measurement.
+          </span>
+        </div>
+        <dl id="diagnostics-grid" class="diagnostics-grid"></dl>
+      </aside>
+    </section>
+
+    <footer class="control-dock" aria-label="Call controls">
+      <button
+        id="call-toggle-btn"
+        type="button"
+        class="btn btn-primary call-toggle"
+        data-mode="start"
+        aria-pressed="false"
+      >
+        Start call
+      </button>
+
+      <form id="speech-form" class="speech-form" autocomplete="off">
+        <label class="sr-only" for="speech-input">Line to speak</label>
+        <input
+          id="speech-input"
+          class="speech-input"
+          type="text"
+          maxlength="2000"
+          placeholder="Type a line for the avatar to speak…"
+          disabled
+        >
+        <button id="speak-btn" type="submit" class="btn btn-secondary" disabled>
+          Speak
+        </button>
+      </form>
+
+      <button
+        id="stop-btn"
+        type="button"
+        class="btn btn-stop"
+        title="Immediately flush local audio and interrupt (Esc)"
+        disabled
+      >
+        Stop
+      </button>
+
+      <button
+        id="diag-toggle-btn"
+        type="button"
+        class="btn btn-ghost"
+        aria-expanded="false"
+        aria-controls="diagnostics-drawer"
+      >
+        Diagnostics
+      </button>
+    </footer>
+
+    <div id="sr-status" class="sr-only" role="status" aria-live="polite"></div>
+  </main>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
