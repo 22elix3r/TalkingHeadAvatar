@@ -1,0 +1,72 @@
+"""Real-time threaded live session coordinator for the first V3 live slice.
+
+CPU-safe public exports matching docs/v3/LIVE_SLICE.md at commit ed829ef.
+"""
+
+from v3.live_session.clock import EpochPacer, LatencyStats, pts_for_tick, sample_offset_ns, tick_interval_samples
+from v3.live_session.contracts import (
+    BYTES_PER_SAMPLE,
+    BYTES_PER_TICK,
+    DEFAULT_CANCEL_RETRY_INTERVAL_S,
+    DEFAULT_MAX_MOTION_SNAPSHOTS,
+    DEFAULT_MAX_PCM_QUEUE_SAMPLES,
+    DEFAULT_MAX_UNACKED_TICKS,
+    DEFAULT_SHUTDOWN_TIMEOUT_S,
+    DEFAULT_STARTUP_LEAD_SAMPLES,
+    SAMPLE_RATE_HZ,
+    SAMPLES_PER_TICK,
+    SILENCE_TICK_PCM,
+    VIDEO_FPS,
+    MotionProvider,
+    MotionProviderError,
+    ProviderError,
+    RendererProvider,
+    RendererProviderError,
+    RevisionMismatchError,
+    SessionClosedError,
+    SessionConfig,
+    SessionError,
+    SessionPacket,
+    SessionStateError,
+    VoiceProvider,
+    VoiceProviderError,
+)
+from v3.live_session.session import Session
+from v3.live_session.telemetry import ErrorRecord, SessionTelemetry, UnderrunRecord
+
+__all__ = [
+    "BYTES_PER_SAMPLE",
+    "BYTES_PER_TICK",
+    "DEFAULT_CANCEL_RETRY_INTERVAL_S",
+    "DEFAULT_MAX_MOTION_SNAPSHOTS",
+    "DEFAULT_MAX_PCM_QUEUE_SAMPLES",
+    "DEFAULT_MAX_UNACKED_TICKS",
+    "DEFAULT_SHUTDOWN_TIMEOUT_S",
+    "DEFAULT_STARTUP_LEAD_SAMPLES",
+    "EpochPacer",
+    "ErrorRecord",
+    "LatencyStats",
+    "MotionProvider",
+    "MotionProviderError",
+    "ProviderError",
+    "RendererProvider",
+    "RendererProviderError",
+    "RevisionMismatchError",
+    "SAMPLES_PER_TICK",
+    "SAMPLE_RATE_HZ",
+    "SILENCE_TICK_PCM",
+    "Session",
+    "SessionClosedError",
+    "SessionConfig",
+    "SessionError",
+    "SessionPacket",
+    "SessionStateError",
+    "SessionTelemetry",
+    "UnderrunRecord",
+    "VIDEO_FPS",
+    "VoiceProvider",
+    "VoiceProviderError",
+    "pts_for_tick",
+    "sample_offset_ns",
+    "tick_interval_samples",
+]
