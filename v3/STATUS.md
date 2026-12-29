@@ -4,9 +4,16 @@
 
 ## Current R1 • six offline Pro takes
 
-The Pro digest passed. See [branch experiments and eye review](../docs/v3/BRANCHED_PERFORMANCE.md) and the [reproduction commands](../docs/v3/VIDEO_CEILING.md). The user prefers the overall appearance of B seed 77 to the previous approach and flags temporal eye instability. Inspect frames 59–75 and 252–253 of `v3/artifacts/flashhead/b_77_512/take.mp4`. The next test separates blink duration, gaze and texture from chunk boundaries. No accepted visual or live gate.
+The Pro digest passed. See [branch experiments and eye review](../docs/v3/BRANCHED_PERFORMANCE.md) and the [reproduction commands](../docs/v3/VIDEO_CEILING.md). The user prefers the overall appearance of B seed 77 to the previous approach and flags temporal eye instability. Inspect frames 59–75 and 252–253 of `v3/artifacts/flashhead/b_77_512/take.mp4`. The next test must demonstrate selective repair and reliable gaze measurements before integration. No accepted visual or live gate.
 
 All six takes completed with validated 25 Hz events. The warm greeting at 720 square used an additional `--size 720` run. The interrupted audition seed 77 and 720 greeting were rerun from the start. Maximum sampled whole-device use was 8,919 MiB across 512 runs and 11,593 MiB for the 720 greeting. Group throughput from audio features through CPU RGB was 4.81–4.90 fps at 512 and 2.18 fps at 720, excluding encode and concurrent speech. Changing resolution changed the gesture too. The 720 greeting still has heavy lids. Use Pro for offline study only.
+
+### Controlled probes and eye review • experimental
+
+- Ran `v3.forks.cli shifted` in separate offset 0 and 14 runs (resumed after interruption). Each yielded 280 frames with identical trimmed WAV hashes. In `artifacts/forks/shifted_b_77_252_probe/eyes.png` the shifted eyes are clear at 252–253. Blink timing and sampling alignment also changed, so the boundary alone is unproven. In `v3.forks.cli counterfactual` the replay after five other branches matched all 28 RGB frames, final motion and RNG state. This demonstrates repeatability for this probe.
+- Ran `python3 -m v3.ocular.cli --take-dir v3/artifacts/flashhead/b_77_512 --out-dir v3/artifacts/ocular/b_77_512`. All 307 gaze samples were rejected (54 occluded, 253 flagged as smeared). The controller treated the long closure as expressive. The longest closure went from 680 to 640 ms. Reject this track for integration.
+- Separately ran `python3 -m v3.eye_surface correct --input v3/artifacts/flashhead/b_77_512/take.mp4 --output v3/artifacts/eye_surface/b_77_512_analytic/corrected.mp4 --out-dir v3/artifacts/eye_surface/b_77_512_analytic --mode analytic --dump-frames 59-75,250-255`. This altered 260/307 frames, with zero changed pixels outside the eye masks before encoding. Sharper irises at 252–253 came with overly bright reflections and a questionable glint as lids narrowed at 254. The long closure persists. Keep the original as baseline.
+- `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python3 -m pytest v3/tests/{ocular,eye_surface,forks,flashhead} -ra` passed 96 tests. Ruff passed on the three new modules and their tests. These checks do not establish visual acceptance.
 
 ## Prior setup • audio-driven video
 
