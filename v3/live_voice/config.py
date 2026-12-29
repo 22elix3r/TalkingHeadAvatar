@@ -90,6 +90,21 @@ def resolve_repo_path(path: Path | str, repo_root: Path | None = None) -> Path:
     return candidate.resolve()
 
 
+def resolve_interpreter_path(path: Path | str, repo_root: Path | None = None) -> Path:
+    """Resolve an interpreter path relative to `repo_root` without dereferencing symlinks.
+
+    Virtual environment entrypoints (such as `v3/.local/r2/.venv/bin/python`) are
+    symlinks to the base Python binary. Preserving the symlink path via `Path.absolute()`
+    keeps Python's PEP 405 `pyvenv.cfg` discovery intact instead of collapsing to the
+    system interpreter.
+    """
+    root = REPO_ROOT if repo_root is None else Path(repo_root).expanduser().resolve()
+    candidate = Path(path).expanduser()
+    if not candidate.is_absolute():
+        candidate = root / candidate
+    return candidate.absolute()
+
+
 @dataclass(frozen=True)
 class VoicePromptConfig:
     """Explicit voice conditioning prompt configuration with provenance and authorization policy.

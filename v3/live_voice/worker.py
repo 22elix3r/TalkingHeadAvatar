@@ -345,6 +345,8 @@ def _run_worker(ctrl_fd: int, data_fd: int) -> int:
             {
                 "protocol_version": PROTOCOL_VERSION,
                 "pid": os.getpid(),
+                "python_executable": sys.executable,
+                "sys_prefix": sys.prefix,
                 "backend": backend_mode,
                 "backend_name": backend.backend_name,
                 "trace_kind": backend.trace_kind,

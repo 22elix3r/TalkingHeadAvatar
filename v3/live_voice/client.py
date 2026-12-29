@@ -39,6 +39,7 @@ from v3.live_voice.config import (
     REQUIRED_DOTS_MODEL_FILES,
     VerifiedVoicePrompt,
     VoicePromptConfig,
+    resolve_interpreter_path,
     resolve_repo_path,
     technical_synthetic_prompt_config,
     verify_voice_prompt_policy,
@@ -267,7 +268,7 @@ class Voice:
         self._python_executable: Path | None = (
             None
             if backend == "synthetic_stub"
-            else resolve_repo_path(
+            else resolve_interpreter_path(
                 DEFAULT_R2_PYTHON if python_executable is None else python_executable,
                 repo_root=self._repo_root,
             )
@@ -362,6 +363,11 @@ class Voice:
     def worker_pid(self) -> int | None:
         with self._lock:
             return None if self._proc is None else self._proc.pid
+
+    @property
+    def python_executable(self) -> Path | None:
+        """Return the configured worker Python interpreter path with symlinks preserved."""
+        return self._python_executable
 
     @property
     def worker_info(self) -> dict[str, Any]:

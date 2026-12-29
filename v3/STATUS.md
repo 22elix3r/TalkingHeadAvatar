@@ -22,9 +22,13 @@ The default renderer now resolves the current visible CUDA device once. Repeated
 
 ### Speech IPC probe
 
-57 CPU tests passed with `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python3 -m pytest v3/tests/live_voice v3/tests/live_session -ra`. The first worker version resolved the R2 executable symlink to system Python, causing a missing loguru startup failure. For this diagnostic only, preserved the absolute venv executable path in memory before start. A fix and unmodified default retest are required.
+57 CPU tests passed with `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python3 -m pytest v3/tests/live_voice v3/tests/live_session -ra`. The first worker version resolved the R2 executable symlink to system Python, causing a missing loguru startup failure. For this diagnostic only, preserved the absolute venv executable path in memory before start. See the default retest below.
 
 Isolated GPU under `flock v3/.gpu.lock`, default dots technical synthetic voice, one warmup and two utterances. Startup 28.62 s. First turn delivered PCM at 151 ms and was cancelled after three packets. Consumer iterator ended before the replacement turn. That turn yielded first PCM at 233 ms and delivered 2.40 s in 16 packets over 1.417 s to EOF. Single observation, no browser or rendering, no acoustic cutoff or character voice claim.
+
+### Speech worker default retest
+
+The interpreter path now preserves the R2 virtual environment symlink. Unmodified Voice() with the technical synthetic prompt started in 26.10 s under the GPU lock. In one isolated run, first PCM arrived at 146 ms. Cancelling after three packets stopped the consumer. The same worker delivered replacement PCM at 148 ms and completed 2.56 s of audio in 1.413 s across 17 packets. These are provider measurements only. The 70 voice and session CPU tests passed, including real subprocess symlink regressions. Ruff passed on the voice package and its tests.
 
 ### Browser transport checkpoint
 
