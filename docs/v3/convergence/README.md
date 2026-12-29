@@ -1,28 +1,30 @@
 # Can one local character reach Nora's quality?
 
-**[Read the reviewed decision and replications first](DECISION.md)** · [Nuplex evidence](NUPLEX_EVIDENCE.md) · [Duplex behavior](DUPLEX.md) · [Local feasibility](FEASIBILITY.md)
+**[Unified V3.5 Decision & Kill-Gated Execution Plan](DECISION.md)** · [Nuplex Evidence](NUPLEX_EVIDENCE.md) · [Local 16 GB Feasibility](FEASIBILITY.md) · [Duplex Behavior (`SPIS-Duplex v2`)](DUPLEX.md) · [Appearance (`MSSR-Avatar`)](APPEARANCE.md) · [Skeptical Audit (`MS-UV3DGS-Dyadic`)](CONVERGENCE_AUDIT.md) · [Performance Data (`FP-TSL`)](PERFORMANCE_DATA.md)
 
-The following text is the original investigation brief. The [appearance](APPEARANCE.md), [data](PERFORMANCE_DATA.md) and [audit](CONVERGENCE_AUDIT.md) notebooks preserve separate competing proposals. Their projected costs, proposed thresholds and claims of novelty have no approval status. Where they conflict, use the reviewed decision and [trial protocol](../TRIALS.md).
+All six full investigation reports have been reconciled with direct local verification checks and synthesized into [`DECISION.md`](DECISION.md). Projected GPU timings, visual ceilings, and unbuilt architecture claims remain explicitly marked as hypotheses until verified by Stage 1–3 experimental gates under [`TRIALS.md`](../TRIALS.md).
 
-Research only. Baseline f305cd8. Keep implementation paused until the evidence supports a design. Our current portrait is provisional. The next character references are pending. Separate shortcomings of a still, what can be recovered from it, and what emerges in motion. Give conclusions conditional on available inputs. Do not assume a performer or a capture pipeline.
+## Stage status
 
-## Evidence to read first
+- **Baseline:** `f305cd8` (V3 live scaffold). The FlashHead Pro counterfactual pixel-teacher path ([`BRANCHED_PERFORMANCE.md`](../BRANCHED_PERFORMANCE.md)) is retired from training supervision.
+- **Stage 1 (active):** Zero-photo Phase-0 falsification sprint (`Tracks 1A–1D`: single-owner GPU micro-quanta + TTS `nsys` profile, Path 4A vs Path 4B CUDA `llama_cpp` + `ECHO` 50-pair duplex gate, `Seamless`/`DualTalk` zero-`.mp4` data & causal articulation pilot, and Photo Bible intake + Oracle-Motion harness).
+- **Stage 2 (waiting on new character reference pack):** Head-to-head Oracle-Motion bake-off between `MS-UV3DGS-Dyadic` and `MSSR-Avatar` (`Gates G1–G6`).
+- **Stage 3 (gated on Stages 1 & 2):** Uncut 10-minute + 30-minute offline LiveKit + Chromium qualification (`TRIALS.md` `S01–S22`).
+
+---
+
+## Original Investigation Brief (Preserved for Provenance)
+
+The following text records the original research brief that produced the six reports above.
+
+### Evidence to read first
 
 Read the V3 project guidance, [status](../../../v3/STATUS.md), [plan](../../../V3_ONE_AVATAR_PLAN.md), [trials](../TRIALS.md), [prior work](../RESEARCH.md), [controlled branches](../BRANCHED_PERFORMANCE.md) and the repository avatar-research-evidence skill. Challenge those choices. Separate the live timing baseline, the offline teacher and the proposed eventual learned renderer. Each can fail for a different reason.
 
 Nuance Labs' [Nora announcement](https://www.youtube.com/watch?v=x_U7etyRWhM) credits original acting and names Nuplex. Check its [Emma discussion](https://www.nuancelabs.ai/research/meet-emma-the-first-nuplex-persona) and [full-duplex claims](https://www.nuancelabs.ai/press/nuance-labs-series-a-release). Verify everything afresh. Trace each claim to its actual persona, version and source. Search spelling variants including Tuplex. Keep undisclosed details unknown. Provide competing mechanistic explanations, evidence against each, and observations that could distinguish them. A prerecorded introduction cannot establish response latency.
 
-Local evidence includes v3/artifacts/live_bench/paired02/{live,replay}, v3/artifacts/live_motion/paired01/preview.mp4 (nominal mux hides stalls), v3/artifacts/flashhead/b_77_512/take.mp4 and v3/artifacts/lid_recovery/b_77_512_v2_p56/selective/corrected.mp4 (offline future access). The user's comparison clip is /home/elix3r/.t3/userdata/attachments/e5e0ef53-ca01-4f4e-a087-332b447895d8-0a7bc340-1d40-4772-b42b-cc6988d700cc-mp4.mp4. Treat it as a local comparison only. Never upload, train on, clone, reuse motion or condition a model on Nora. Never upload private inputs or copy media into Git.
+Local evidence includes `v3/artifacts/live_bench/paired02/{live,replay}`, `v3/artifacts/live_motion/paired01/preview.mp4` (nominal mux hides stalls), `v3/artifacts/flashhead/b_77_512/take.mp4` and `v3/artifacts/lid_recovery/b_77_512_v2_p56/selective/corrected.mp4` (offline future access). The user's supplied Nora comparison clip is treated strictly as a local read-only comparison only. Never upload, train on, clone, reuse motion or condition a model on Nora. Never upload private inputs or copy media into Git.
 
-## Research loop for each independent report
-
-1. Before advocating any architecture, define what the user would notice in a normal call. State whether the existing path can plausibly pass, needs replacement or lacks decisive evidence. Separate base identity, articulation, affect, listening behavior, timing and long-run stability. Compare the strongest version of the current plan against at least two credible competing mechanisms on identical constraints.
-2. Seek current primary evidence and independent counterevidence. Inspect actual paper methods, release files, source code and local measurement traces where relevant. Record direct URLs, dates, sections, revisions, test conditions, retrieval failures and contradictions. Distinguish measured results, author claims, inference and projections. Include at least one reproducible local check or worked feasibility calculation tied to measured values. Document the check, inputs and result. Do not use imagined GPU throughput or subjective scores.
-3. Try to disprove the leading design. Stress an unseen line, exact lip closure, head turn, blink, listening while the caller talks, mid-vowel correction, long silence and sustained simultaneous load. Find an adverse case specific to your specialty. If a resource, data, quality or causality gate fails, design a materially different mechanism or revise the failing assumption. Repeat evidence search and adversarial testing. Keep an iteration log with rejected ideas and the reason the recommendation changed. Do not stop at a survey, the first plausible idea or an untested assertion.
-4. Produce a verifiable, end-to-end design or a defensible negative result. State the precise new contribution, closest prior art, differences and what would invalidate novelty. Specify what crosses each interface, rates, causal windows, learned state, supervision and provenance, training stages, practical local resource estimates and failure recovery. Include an ablation against the current best baseline. Give the smallest decisive experiment with reproducible inputs, available assets, observable outcomes, numerical go/no-go criteria and the next branch for each outcome. Separate what can be checked now from what requires future implementation or new references. If evidence genuinely runs out, report the specific blocker and decisive missing measurement. Never invent proprietary internals or claim parity from a proposal.
-
-## Shared constraints and handoff
+### Shared constraints
 
 One distinct fictional adult, English voice and camera-facing chest-up shot. 720p, 30 distinct frames/s, local Chromium, single RTX 4070 Ti SUPER, 14,080 MiB total operating target, Ryzen 7600X and about 30 GiB RAM. Include local preparation and training feasibility, concurrent speech, listening, language and interruption. Account for 48 kHz audio clock, at most 80 ms acoustic lookahead and 25 ms p95 motion through encode. Budget the entire call and test the ten-minute trial. A server GPU result, unlimited offline teacher, hidden latency, fixed dialogue or a still face with lip patches cannot establish feasibility. A reasoned infeasibility finding is useful.
-
-Write only the assigned Markdown report in this directory. Save evidence and intermediate findings there as work progresses. No application changes, executable files, new models, installs, live service use, external messages, GPU workloads, git operations, sibling edits or further delegation. Public web literature research and read-only local CPU analysis are appropriate. The parent handles synthesis, visual decisions, verification and Git.

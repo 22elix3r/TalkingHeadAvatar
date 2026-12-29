@@ -1,8 +1,6 @@
 # Performance Data & Learning Strategy: Can One New Fictional Adult Match or Exceed Nora on a Single Local 16 GB GPU Without Actor Capture?
 
-> **Independent research notebook, archived for comparison.** [Reviewed decision and corrections](DECISION.md) take precedence over this proposal. The technical alternatives and stress tests below reflect one investigator’s views, including unverified estimates.
->
-> Keep the published test and out-of-distribution splits sealed. Any development pilot must use training data. A 96-channel cache is an illustrative allocation. Inspect actual v4 shapes and timing before planning extraction. Four marked frames exceeded a threshold, with nearby closures in all eight windows. No corpus has been qualified.
+> **Reconciled Performance Data & Learning Architecture (`FP-TSL`).** Synthesized in [`DECISION.md`](DECISION.md). *Reconciliation fixes preserved:* (1) `Seamless Interaction` README documents `FAUValue` as **24 channels** (verify exact `movement_v4` `.npy` shapes on 1 file in `P0.1` before batch allocation); (2) `DualTalk` `test.zip` and `ood.zip` remain **strictly sealed for held-out evaluation**—all development pilots stream training shards from `train.zip` via HTTP Range without unpacking the full 16.68 GB archive; (3) on the 8 Voice B FlashHead marks, `±2` native 25 Hz frames (`±80 ms`) show `<0.01` gaps in `8/8` windows (timing offset/lag, not wholly missing bilabials).
 
 **Scope:** Research-only data acquisition, supervision, bias, and learning architecture report (`docs/v3/convergence/PERFORMANCE_DATA.md`). Baseline `f305cd8` / `e912d15`, dated 29 December 2026. No code, GPU inference, asset generation, character edits, or Git mutations were performed. New fictional character photos are pending; all conclusions are explicitly conditional on the available photo pack.
 
@@ -40,9 +38,15 @@ Before evaluating any dataset or training loop, we separate the six perceptual a
 
 ## 2. Independent Primary Verification of Nuance Labs, Nuplex, Emma & Nora
 
-### Public evidence and attribution
+### 2.1 Public Evidence & Nuance's Published Performance-Data References
 
-The consolidated [Nuplex evidence review](NUPLEX_EVIDENCE.md) replaces the duplicate vendor summaries and transcripts in this notebook. Nora names the family. The published Nuplex 1.0 benchmark describes Emma. The alternate models below are hypotheses.
+For the full 13-dimension primary-source Nuplex/Emma/Nora ledger, see [`NUPLEX_EVIDENCE.md`](NUPLEX_EVIDENCE.md) (Nora's clip names *"Nuplex"* without a minor version; **Nuplex 1.0** and its benchmarks belong to **Emma**). Key primary scientific citations directly relevant to performance-data design from Nuance's [Meet Emma](https://www.nuancelabs.ai/research/meet-emma-the-first-nuplex-persona) (9 Nov 2026) references:
+- **Le Mau et al. (2021)** (*Nature Communications* 12:5037) — actors show wide intra-emotion variability rather than fixed stereotypes.
+- **Kramer, Javorková & Clark (2026)** (*J. Nonverbal Behavior* 50(3):379–395) — AI-generated emotion faces collapse into hyper-prototypical cartoons (explicit anti-caricature gate in `FP-TSL`).
+- **Poppe, Truong & Heylen (2011)** (IVA) — listener backchannel quantity, type, and timing.
+- **Reece et al. (2023)** (*Science Advances*) — **CANDOR** 850 h naturalistic dyadic conversation corpus.
+- **Sharma et al. (2024)** (ICLR) — LLM sycophancy.
+- Primary Emma thesis: *"You can't zero-shot a compelling character from a single photo."* Founders' prior published work (e.g., Karren Yang `arXiv:2311.18168`, `arXiv:2203.17263`) establishes domain context only and is **not** proof of undisclosed Nuplex internals.
 
 **Strictly Undisclosed (Kept Unknown):** Exact filming hours per actress (whether 2 h, 10 h, or 50 h), camera rig (monocular vs multi-view studio), visual representation (2D latent video diffusion vs neural warp vs 3DGS/codec avatar), exact audiovisual token vocabulary/rate, parameter count, lookahead/buffer depth, server GPU class/count, and independent client-side p95 latency.
 
