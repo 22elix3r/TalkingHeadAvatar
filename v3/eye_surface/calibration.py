@@ -302,6 +302,28 @@ def select_open_calibration_frames(
             )
 
     scored: list[OpenCalibrationFrame] = []
+    # Precompute iris normalized horizontal/vertical offset timeline when full sequence exists
+    iris_rel_by_frame: dict[int, tuple[float, float]] = {}
+    if all_observations is not None:
+        for o in all_observations:
+            if o.geometry_trusted and o.eyes:
+                rels = []
+                for side in EYE_SIDES:
+                    eo = o.eyes[side]
+                    mid_c = 0.5 * (eo.canthus_left_xy + eo.canthus_right_xy)
+                    w_e = max(1.0, eo.eye_width_px)
+                    rels.append(
+                        (
+                            float((eo.iris_center_xy[0] - mid_c[0]) / w_e),
+                            float((eo.iris_center_xy[1] - mid_c[1]) / w_e),
+                        )
+                    )
+                iris_rel_by_frame[o.frame_index] = (
+                    0.5 * (rels[0][0] + rels[1][0]),
+                    0.5 * (rels[0][1] + rels[1][1]),
+                )
+
+    raw_candidates: list[tuple[int, np.ndarray, FrameObservation, float, float]] = []
     for frame_idx, rgb, obs in ordered:
         if not obs.geometry_trusted or obs.head_pose is None:
             continue
@@ -326,16 +348,60 @@ def select_open_calibration_frames(
         if local_vel > config.smear_aperture_drop_vel_threshold:
             continue
 
+        # In a full sequence, also reject a frame 2 frames before a sharp closure drop
+        # if its iris position jumped abruptly relative to the previous frame (pre-blink smear
+        # like b_77_512 frame 252).
+        if (
+            all_observations is not None
+            and (frame_idx + 1) in ap_by_frame
+            and (frame_idx + 2) in ap_by_frame
+        ):
+            next_drop = ap_by_frame[frame_idx + 1] - ap_by_frame[frame_idx + 2]
+            if next_drop > config.smear_aperture_drop_vel_threshold:
+                cur_rel = iris_rel_by_frame.get(frame_idx)
+                prev_rel = iris_rel_by_frame.get(frame_idx - 1)
+                if cur_rel is not None and prev_rel is not None:
+                    rel_jump = math.hypot(
+                        cur_rel[0] - prev_rel[0], cur_rel[1] - prev_rel[1]
+                    )
+                    if rel_jump > 0.045:
+                        continue
+
+        # Measure interior iris gradient sharpness to avoid smeared open-eye calibration frames
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+        gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+        gmag = np.hypot(gx, gy)
+        h_img, w_img = gray.shape
+        sharp_vals = []
+        for side in EYE_SIDES:
+            eo = obs.eyes[side]
+            rad = max(2.0, float(eo.iris_radius_px) * 1.25)
+            x0 = max(0, int(math.floor(eo.iris_center_xy[0] - rad)))
+            y0 = max(0, int(math.floor(eo.iris_center_xy[1] - rad)))
+            x1 = min(w_img, int(math.ceil(eo.iris_center_xy[0] + rad)) + 1)
+            y1 = min(h_img, int(math.ceil(eo.iris_center_xy[1] + rad)) + 1)
+            if x1 > x0 and y1 > y0:
+                sharp_vals.append(float(np.percentile(gmag[y0:y1, x0:x1], 80)))
+        iris_sharp = float(np.mean(sharp_vals)) if sharp_vals else 0.0
+
         reproj_penalty = 1.0 / (1.0 + obs.head_pose.canthus_reproj_error_px)
         score = float(min_iris_conf * min_aspect * min_ap * reproj_penalty)
-        scored.append(
-            OpenCalibrationFrame(
-                frame_index=frame_idx,
-                rgb_u8=rgb,
-                observation=obs,
-                quality_score=score,
+        raw_candidates.append((frame_idx, rgb, obs, score, iris_sharp))
+
+    if raw_candidates:
+        med_sharp = float(np.median([c[4] for c in raw_candidates]))
+        for frame_idx, rgb, obs, score, iris_sharp in raw_candidates:
+            if len(raw_candidates) >= 4 and med_sharp > 1e-4 and iris_sharp < 0.72 * med_sharp:
+                continue
+            scored.append(
+                OpenCalibrationFrame(
+                    frame_index=frame_idx,
+                    rgb_u8=rgb,
+                    observation=obs,
+                    quality_score=score * (0.5 + 0.5 * min(1.5, iris_sharp / max(1e-4, med_sharp))),
+                )
             )
-        )
 
     if len(scored) <= config.max_calibration_frames:
         return scored
@@ -672,17 +738,18 @@ def _detect_catchlights_and_lighting(
                     # Ensure light sits in front of face (-Z_c)
                     if l_spec[2] < -0.15:
                         catchlight_dirs.append(l_spec)
-                        peak_rgb = np.percentile(roi_lin[spec_roi], 92, axis=0)
+                        peak_rgb = np.percentile(roi_lin[spec_roi], 90, axis=0)
                         bg_mask = cornea_region & (~spec_dilated)
                         bg_rgb = (
                             np.median(roi_lin[bg_mask], axis=0)
                             if np.any(bg_mask)
                             else np.zeros(3)
                         )
-                        spec_excess = np.clip(peak_rgb - bg_rgb, 0.05, 1.0)
+                        spec_excess = np.clip(peak_rgb - bg_rgb, 0.03, 1.0)
                         peak_val = float(np.max(spec_excess))
                         catchlight_colors.append(spec_excess / max(1e-4, peak_val))
-                        catchlight_strengths.append(float(np.clip(peak_val * 1.15, 0.18, 0.85)))
+                        # Calibrate conservatively to observed source peak without artificial inflation
+                        catchlight_strengths.append(float(np.clip(peak_val, 0.08, 0.58)))
                         area_px = float(np.sum(spec_roi))
                         catchlight_widths.append(area_px)
 
@@ -699,47 +766,31 @@ def _detect_catchlights_and_lighting(
 
         catchlight_masks_full[side] = roi_mask
 
-    # Build primary catchlight lobe (average binocularly when both eyes saw the room key light)
+    # Build primary catchlight lobe strictly from actually detected source reflections
+    # (never invent synthetic secondary fill lobes or bright dots when absent).
+    catchlights_detected = bool(catchlight_dirs)
     if catchlight_dirs:
         l_dir = np.mean(np.stack(catchlight_dirs, axis=0), axis=0)
         l_dir /= max(1e-8, float(np.linalg.norm(l_dir)))
         l_col = np.mean(np.stack(catchlight_colors, axis=0), axis=0)
-        l_col = np.clip(l_col / max(1e-4, float(np.max(l_col))), 0.82, 1.0)
+        l_col = np.clip(l_col / max(1e-4, float(np.max(l_col))), 0.84, 1.0)
         strength = float(np.mean(catchlight_strengths))
         mean_area = float(np.mean(catchlight_widths))
-        # Crisp window catchlight: smaller area -> sharper shininess exponent
-        shininess = float(np.clip(420.0 / max(1.0, math.sqrt(mean_area)), 120.0, 360.0))
+        # Crisp, localized corneal reflection (higher shininess floor avoids glassy haze)
+        shininess = float(np.clip(440.0 / max(1.0, math.sqrt(mean_area)), 180.0, 360.0))
         primary_lobe = LightLobe(
             direction_cam=l_dir,
             color_linear=l_col,
             shininess=shininess,
             strength=strength,
         )
-        # Subtle secondary room fill reflection on the opposite lower-side hemisphere
-        fill_dir = np.array([-0.35 * l_dir[0], 0.25, -0.88], dtype=np.float64)
-        fill_dir /= max(1e-8, float(np.linalg.norm(fill_dir)))
-        secondary_lobe = LightLobe(
-            direction_cam=fill_dir,
-            color_linear=np.array([0.96, 0.98, 1.0], dtype=np.float64),
-            shininess=75.0,
-            strength=float(0.16 * strength),
-        )
-        catchlights = (primary_lobe, secondary_lobe)
+        catchlights: tuple[LightLobe, ...] = (primary_lobe,)
+        diff_x = float(l_dir[0])
     else:
-        # Gentle fallback soft upper-left daylight key light (OpenCV: -X left, -Y up, -Z front)
-        default_dir = np.array([-0.34, -0.46, -0.82], dtype=np.float64)
-        default_dir /= float(np.linalg.norm(default_dir))
-        catchlights = (
-            LightLobe(
-                direction_cam=default_dir,
-                color_linear=np.array([1.0, 0.98, 0.95], dtype=np.float64),
-                shininess=220.0,
-                strength=0.42,
-            ),
-        )
+        catchlights = ()
+        diff_x = -0.34
 
     # Estimate diffuse key light direction from sclera horizontal gradient + catchlight direction
-    diff_x = float(catchlights[0].direction_cam[0])
     if len(sclera_x_samples) >= 16:
         sx = np.asarray(sclera_x_samples, dtype=np.float64)
         sl = np.asarray(sclera_luma_samples, dtype=np.float64)
@@ -759,6 +810,7 @@ def _detect_catchlights_and_lighting(
         corner_ao_strength=0.14,
         catchlights=catchlights,
         clip_photometric_gain_rgb=np.ones(3, dtype=np.float64),
+        catchlights_detected=catchlights_detected,
     )
     return lighting, catchlight_masks_full
 
@@ -1160,6 +1212,101 @@ def _estimate_clip_photometric_gain(
     return np.clip(ratio, 0.78, 1.32)
 
 
+def _estimate_clip_glint_profile(
+    open_frames: Sequence[OpenCalibrationFrame],
+    eye_models: dict[str, EyeSurfaceModel],
+    clip_intrinsics: CameraIntrinsics | None,
+) -> tuple[dict[str, float] | None, dict[str, float] | None]:
+    """Measure per-eye clean-frame corneal specular excess & max linear luminance in the clip.
+
+    Anchors selective repair catchlight ceilings directly to the actual source clip's glints
+    so shaded eyes or soft/matte clips never receive artificial bright white dots.
+    """
+    if not open_frames or clip_intrinsics is None:
+        return None, None
+
+    peak_excess_by_side: dict[str, list[float]] = {s: [] for s in EYE_SIDES}
+    max_luma_by_side: dict[str, list[float]] = {s: [] for s in EYE_SIDES}
+
+    for cf in open_frames:
+        obs = cf.observation
+        if not obs.geometry_trusted or obs.head_pose is None:
+            continue
+        lin = uint8_srgb_to_linear(cf.rgb_u8)
+        h, w = lin.shape[:2]
+        for side in EYE_SIDES:
+            eo = obs.eyes[side]
+            spline = EyelidApertureSpline(eo.upper_lid_xy, eo.lower_lid_xy)
+            x0, y0, x1, y1 = spline.bounding_box(w, h, pad_px=1)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            uu, vv = np.meshgrid(
+                np.arange(x0, x1, dtype=np.float64) + 0.5,
+                np.arange(y0, y1, dtype=np.float64) + 0.5,
+            )
+            ap_eval = spline.evaluate_grid(uu, vv, inset_px=0.5, feather_px=0.8)
+            dist_iris = np.hypot(
+                uu - eo.iris_center_xy[0], vv - eo.iris_center_xy[1]
+            )
+            cornea_m = (
+                ap_eval.inside_mask
+                & (ap_eval.alpha > 0.25)
+                & (dist_iris <= 0.92 * max(2.0, eo.iris_radius_px))
+            )
+            if int(np.sum(cornea_m)) < 6:
+                continue
+            roi_lin = lin[y0:y1, x0:x1]
+            luma = (
+                0.2126 * roi_lin[..., 0]
+                + 0.7152 * roi_lin[..., 1]
+                + 0.0722 * roi_lin[..., 2]
+            )
+            max_c = np.max(roi_lin, axis=-1)
+            min_c = np.min(roi_lin, axis=-1)
+            sat = (max_c - min_c) / np.maximum(max_c, 1e-4)
+            ksize = max(3, int(round(eo.iris_radius_px * 0.65)) | 1)
+            local_bg = cv2.GaussianBlur(luma, (ksize, ksize), 0.0)
+
+            iris_med = float(np.median(luma[cornea_m]))
+            hl_mask = (
+                cornea_m
+                & ((luma - iris_med) > 0.06)
+                & ((luma - local_bg) > 0.03)
+                & (sat < 0.48)
+            )
+            if np.any(hl_mask):
+                excess = float(np.percentile(luma[hl_mask] - iris_med, 90))
+                max_l = float(np.percentile(luma[hl_mask], 95))
+            else:
+                excess = 0.0
+                max_l = float(np.percentile(luma[cornea_m], 95))
+            peak_excess_by_side[side].append(float(np.clip(excess, 0.0, 0.65)))
+            max_luma_by_side[side].append(float(np.clip(max_l, 0.02, 0.85)))
+
+    if not any(peak_excess_by_side.values()):
+        return None, None
+
+    peak_out: dict[str, float] = {}
+    max_out: dict[str, float] = {}
+    for side in EYE_SIDES:
+        if peak_excess_by_side[side]:
+            peak_out[side] = float(np.median(peak_excess_by_side[side]))
+            max_out[side] = float(np.median(max_luma_by_side[side]))
+        else:
+            peer = "image_right" if side == "image_left" else "image_left"
+            peak_out[side] = (
+                float(np.median(peak_excess_by_side[peer]))
+                if peak_excess_by_side[peer]
+                else 0.0
+            )
+            max_out[side] = (
+                float(np.median(max_luma_by_side[peer]))
+                if max_luma_by_side[peer]
+                else float(np.mean(eye_models[side].sclera_color_linear))
+            )
+    return peak_out, max_out
+
+
 def calibrate_binocular_model(
     neutral_rgb_u8: np.ndarray,
     tracker: FaceTracker,
@@ -1313,9 +1460,12 @@ def calibrate_binocular_model(
         cfg,
     )
 
-    # Pass 4: Photometric clip anchoring against open clip sclera
+    # Pass 4: Photometric clip anchoring against open clip sclera + clip glint ceiling
     clip_gain = _estimate_clip_photometric_gain(
         selected_open, eye_models, lighting, eff_clip_intr
+    )
+    clip_glint_peak, clip_glint_max_luma = _estimate_clip_glint_profile(
+        selected_open, eye_models, eff_clip_intr
     )
     lighting = LightingCalibration(
         diffuse_direction_cam=lighting.diffuse_direction_cam,
@@ -1326,6 +1476,9 @@ def calibrate_binocular_model(
         corner_ao_strength=lighting.corner_ao_strength,
         catchlights=lighting.catchlights,
         clip_photometric_gain_rgb=clip_gain,
+        catchlights_detected=lighting.catchlights_detected,
+        clip_glint_peak_linear=clip_glint_peak,
+        clip_glint_max_luma_linear=clip_glint_max_luma,
     )
 
     metrics: dict[str, Any] = {
@@ -1339,6 +1492,9 @@ def calibrate_binocular_model(
         "selected_open_frame_indices": [cf.frame_index for cf in selected_open],
         "clip_photometric_gain_rgb": [float(x) for x in clip_gain],
         "catchlight_lobes_detected": len(lighting.catchlights),
+        "catchlights_detected": bool(lighting.catchlights_detected),
+        "clip_glint_peak_linear": clip_glint_peak,
+        "clip_glint_max_luma_linear": clip_glint_max_luma,
     }
 
     return BinocularCalibration(

@@ -35,9 +35,10 @@ Calibration (`v3.eye_surface.calibration.calibrate_binocular_model`) anchors bot
 
 ## Driving Modes & Control Interface
 
-Three independent modes are supported via `CorrectionConfig.mode` / `--mode`:
+Four independent modes are supported via `CorrectionConfig.mode` / `--mode`:
 
-- **`analytic` (default):** Jointly fits binocular `(yaw, pitch, vergence)` per frame from MediaPipe tracked canthi, rigid pose, and iris landmarks. Applies a confidence-weighted, saccade-preserving head-local stabilizer that rejects rapid pre-blink closure-onset smear frames (`smear_aperture_drop_vel_threshold`), preserves corroborated open-eye saccades (`saccade_threshold_deg`), holds pre-blink fixation through visible closing frames, and switches across the closed blink apex when gaze shifts during a blink. Use `--causal` for strictly causal hold-forward filtering.
+- **`selective`:** Defect-gated narrow residual repair mode. Retains clean and protected frames **bit-for-bit unchanged before encoding** (`exact_passthrough_pre_encode == True`, `status == "retained_clean_frame"`), measures per-eye iris/limbus blur, contrast loss, diffuse appearance divergence, and corroborating gaze instability against the clip's own clean open-eye baseline (excluding foreign occluders and specular peaks), schedules smooth hysteresis onset/exit (`--selective-onset`, `--selective-exit`), enforces strict narrowing-lid, low-confidence, and occlusion protection (`passthrough_narrowing_lid`, `passthrough_low_gaze_confidence`, `passthrough_low_pose_confidence`, `passthrough_occluded`), composes an asymmetric-bounded narrow residual over the iris/perilimbal defect zone only (leaving peripheral sclera and corners untouched), and caps corneal glints strictly to the clip's calibrated source glint ceiling without inventing bright dots or letting reflections persist into narrowing lids. Also honors `--gaze-track` / `GazeControlFrame` if supplied.
+- **`analytic` (default):** Jointly fits binocular `(yaw, pitch, vergence)` per frame from MediaPipe tracked canthi, rigid pose, and iris landmarks and renders full-aperture 3D eye appearance. Applies a confidence-weighted, saccade-preserving head-local stabilizer that rejects rapid pre-blink closure-onset smear frames (`smear_aperture_drop_vel_threshold`) and uncorroborated pre-gap jumps, preserves corroborated open-eye saccades (`saccade_threshold_deg`), holds pre-blink fixation through visible closing frames, and switches across the closed blink apex when gaze shifts during a blink. Use `--causal` for strictly causal hold-forward filtering.
 - **`external`:** Driven by an explicit per-frame gaze and confidence track (`--gaze-track <path.json|path.jsonl>` or Python `Mapping[int, GazeControlFrame]`) with zero dependency on other modules' files.
 - **`passive`:** Runs the full MediaPipe tracking, 3D pose/gaze fitting, and diagnostics while passing every frame through **bit-for-bit unchanged** prior to encoding (`total_changed_pixels == 0`).
 
@@ -79,7 +80,15 @@ Confidence behavior (`--external-fallback`):
 Run from the repository root with offline flags:
 
 ```sh
-# 1. Run analytic 3D correction on b_77_512 and dump inspection strips around blink/smear frames
+# 1. Run selective defect-only narrow residual repair on b_77_512 (retaining clean frames bit-for-bit before encode)
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python3 -m v3.eye_surface correct \
+  --input v3/artifacts/flashhead/b_77_512/take.mp4 \
+  --output v3/artifacts/eye_surface/b_77_512_selective/corrected.mp4 \
+  --out-dir v3/artifacts/eye_surface/b_77_512_selective \
+  --mode selective \
+  --dump-frames 59-75,250-255
+
+# 2. Run full-aperture analytic 3D correction on b_77_512
 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python3 -m v3.eye_surface correct \
   --input v3/artifacts/flashhead/b_77_512/take.mp4 \
   --output v3/artifacts/eye_surface/b_77_512_analytic/corrected.mp4 \
@@ -87,17 +96,17 @@ HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python3 -m v3.eye_surface correct \
   --mode analytic \
   --dump-frames 59-75,250-255
 
-# 2. Generate matched passive baseline (unchanged pixels + full diagnostics)
+# 3. Generate matched passive baseline (unchanged pixels + full diagnostics)
 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python3 -m v3.eye_surface correct \
   --input v3/artifacts/flashhead/b_77_512/take.mp4 \
   --output v3/artifacts/eye_surface/b_77_512_passive/baseline.mp4 \
   --out-dir v3/artifacts/eye_surface/b_77_512_passive \
   --mode passive
 
-# 3. Inspect quantitative summary from diagnostics.json and frames.jsonl
-python3 -m v3.eye_surface inspect v3/artifacts/eye_surface/b_77_512_analytic
+# 4. Inspect quantitative summary (reason codes, repaired spans, glint boost, retention)
+python3 -m v3.eye_surface inspect v3/artifacts/eye_surface/b_77_512_selective
 
-# 4. Standalone calibration + reuse with an explicit external gaze track
+# 5. Standalone calibration + reuse with an explicit external gaze track
 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python3 -m v3.eye_surface calibrate \
   --portrait v3/.local/r1/banana01/master-720.png \
   --video v3/artifacts/flashhead/b_77_512/take.mp4 \

@@ -104,9 +104,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_cor.add_argument(
         "--mode",
-        choices=("analytic", "external", "passive"),
+        choices=("analytic", "selective", "external", "passive"),
         default="analytic",
-        help="Driving mode: analytic (default), external (--gaze-track), or passive baseline.",
+        help="Driving mode: analytic (default), selective (defect-only narrow residual), external (--gaze-track), or passive baseline.",
     )
     p_cor.add_argument(
         "--portrait",
@@ -142,6 +142,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_cor.add_argument("--causal", action="store_true", help="Use strictly causal gaze stabilization.")
     p_cor.add_argument("--no-catchlights", action="store_true")
     p_cor.add_argument("--no-occlusion-protection", action="store_true")
+    p_cor.add_argument(
+        "--selective-onset",
+        type=float,
+        default=0.46,
+        help="Selective mode hysteresis onset threshold in (0, 1] (default: 0.46).",
+    )
+    p_cor.add_argument(
+        "--selective-exit",
+        type=float,
+        default=0.24,
+        help="Selective mode hysteresis exit threshold in (0, onset] (default: 0.24).",
+    )
+    p_cor.add_argument(
+        "--selective-max-blend",
+        type=float,
+        default=0.84,
+        help="Selective mode maximum narrow residual blend weight in (0, 1] (default: 0.84).",
+    )
     p_cor.add_argument("--crf", type=int, default=14)
     p_cor.add_argument(
         "--dump-frames",
@@ -258,6 +276,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             external_fallback_policy=args.external_fallback,
             enable_catchlights=not bool(args.no_catchlights),
             enable_occlusion_protection=not bool(args.no_occlusion_protection),
+            selective_onset_threshold=float(args.selective_onset),
+            selective_exit_threshold=float(args.selective_exit),
+            selective_residual_max_blend=float(args.selective_max_blend),
         )
         summary = process_video_clip(
             args.input,

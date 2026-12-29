@@ -32,6 +32,35 @@ EXPECTED_LANDMARKER_SHA256: str = (
 SAMPLE_RATE_HZ: int = 48_000
 EYE_SIDES: tuple[str, str] = ("image_left", "image_right")
 
+# Canonical machine-readable diagnostic & protection reason codes
+REASON_PASSIVE_BASELINE: str = "passive_baseline"
+REASON_RETAINED_CLEAN: str = "retained_clean_frame"
+REASON_PASSTHROUGH_CONTROL_DISABLED: str = "passthrough_control_disabled"
+REASON_PASSTHROUGH_UNTRUSTED_GEOMETRY: str = "passthrough_untrusted_geometry"
+REASON_PASSTHROUGH_EXTERNAL_OCCLUDED: str = "passthrough_external_occluded"
+REASON_PASSTHROUGH_UNTRUSTED_LID: str = "passthrough_untrusted_lid"
+REASON_PASSTHROUGH_CLOSED: str = "passthrough_closed"
+REASON_PASSTHROUGH_NARROWING_LID: str = "passthrough_narrowing_lid"
+REASON_PASSTHROUGH_LOW_GAZE_CONFIDENCE: str = "passthrough_low_gaze_confidence"
+REASON_PASSTHROUGH_LOW_POSE_CONFIDENCE: str = "passthrough_low_pose_confidence"
+REASON_PASSTHROUGH_OCCLUDED: str = "passthrough_occluded"
+REASON_PASSTHROUGH_EMPTY_ROI: str = "passthrough_empty_roi"
+REASON_PASSTHROUGH_NO_GLOBE_HIT: str = "passthrough_no_globe_hit"
+REASON_PASSTHROUGH_ZERO_RESIDUAL: str = "passthrough_zero_residual"
+REASON_PASSTHROUGH_MIXED: str = "passthrough_mixed"
+
+REASON_DEFECT_IRIS_BLUR: str = "defect_iris_blur"
+REASON_DEFECT_CONTRAST_LOSS: str = "defect_iris_contrast_loss"
+REASON_DEFECT_APPEARANCE_DIVERGENCE: str = "defect_appearance_divergence"
+REASON_DEFECT_GAZE_INSTABILITY: str = "defect_gaze_instability"
+REASON_TEMPORAL_HYSTERESIS_HOLD: str = "temporal_hysteresis_hold"
+REASON_TEMPORAL_BILATERAL_COUPLE: str = "temporal_bilateral_couple"
+
+STATUS_APPLIED: str = "applied"
+STATUS_ATTENUATED_NEAR_CLOSED: str = "attenuated_near_closed"
+STATUS_REPAIRED_SELECTIVE: str = "repaired_selective"
+STATUS_REPAIRED_SELECTIVE_TRANSITION: str = "repaired_selective_transition"
+
 
 class EyeSurfaceError(RuntimeError):
     """Base error for the experimental 3D eye surface subsystem."""
@@ -470,9 +499,12 @@ class LightingCalibration:
     corner_ao_strength: float
     catchlights: tuple[LightLobe, ...]
     clip_photometric_gain_rgb: np.ndarray  # (3,) linear RGB multiplier anchored to clip open sclera
+    catchlights_detected: bool = True
+    clip_glint_peak_linear: dict[str, float] | None = None
+    clip_glint_max_luma_linear: dict[str, float] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "diffuse_direction_cam": [float(x) for x in self.diffuse_direction_cam],
             "ambient_weight": float(self.ambient_weight),
             "diffuse_weight": float(self.diffuse_weight),
@@ -483,12 +515,25 @@ class LightingCalibration:
             "clip_photometric_gain_rgb": [
                 float(x) for x in self.clip_photometric_gain_rgb
             ],
+            "catchlights_detected": bool(self.catchlights_detected),
         }
+        if self.clip_glint_peak_linear is not None:
+            payload["clip_glint_peak_linear"] = {
+                str(k): float(v) for k, v in self.clip_glint_peak_linear.items()
+            }
+        if self.clip_glint_max_luma_linear is not None:
+            payload["clip_glint_max_luma_linear"] = {
+                str(k): float(v) for k, v in self.clip_glint_max_luma_linear.items()
+            }
+        return payload
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "LightingCalibration":
         d = np.asarray(data["diffuse_direction_cam"], dtype=np.float64)
         d = d / max(1e-8, float(np.linalg.norm(d)))
+        catchlights = tuple(LightLobe.from_dict(c) for c in data["catchlights"])
+        raw_peak = data.get("clip_glint_peak_linear")
+        raw_max_luma = data.get("clip_glint_max_luma_linear")
         return cls(
             diffuse_direction_cam=d,
             ambient_weight=float(data["ambient_weight"]),
@@ -496,9 +541,22 @@ class LightingCalibration:
             upper_lid_shadow_strength=float(data["upper_lid_shadow_strength"]),
             upper_lid_shadow_decay_px=float(data["upper_lid_shadow_decay_px"]),
             corner_ao_strength=float(data["corner_ao_strength"]),
-            catchlights=tuple(LightLobe.from_dict(c) for c in data["catchlights"]),
+            catchlights=catchlights,
             clip_photometric_gain_rgb=np.asarray(
                 data["clip_photometric_gain_rgb"], dtype=np.float64
+            ),
+            catchlights_detected=bool(
+                data.get("catchlights_detected", len(catchlights) > 0)
+            ),
+            clip_glint_peak_linear=(
+                None
+                if raw_peak is None
+                else {str(k): float(v) for k, v in raw_peak.items()}
+            ),
+            clip_glint_max_luma_linear=(
+                None
+                if raw_max_luma is None
+                else {str(k): float(v) for k, v in raw_max_luma.items()}
             ),
         )
 
@@ -678,9 +736,13 @@ class BinocularCalibration:
 class CorrectionConfig:
     """Configuration for 3D binocular calibration, gaze solving, rendering, and safety gates."""
 
-    # Driving mode: "analytic" (MediaPipe joint fit + blink-safe stabilization),
-    # "external" (explicit per-frame gaze & confidence track), or
-    # "passive" (unchanged pixel baseline with full tracking & diagnostics).
+    # Driving mode:
+    # - "analytic": MediaPipe joint fit + blink-safe stabilization (full aperture 3D render)
+    # - "selective": retains good frames bit-for-bit before encoding; applies narrow residual
+    #   repair strictly over measured open-eye defects with hysteresis onset/exit, narrowing-lid
+    #   and occlusion/confidence protection, and calibrated source glints
+    # - "external": explicit per-frame gaze & confidence track
+    # - "passive": unchanged pixel baseline with full tracking & diagnostics
     mode: str = "analytic"
     focal_length_factor: float = 1.6
 
@@ -740,8 +802,39 @@ class CorrectionConfig:
     catchlight_strength_scale: float = 1.0
     lid_shadow_scale: float = 1.0
 
+    # Selective defect-only repair, temporal onset/exit, protection & calibrated glints
+    selective_onset_threshold: float = 0.46
+    selective_exit_threshold: float = 0.24
+    selective_full_defect_score: float = 0.72
+    selective_single_frame_spike_threshold: float = 0.62
+    selective_min_clean_baseline_frames: int = 4
+    selective_min_aperture_px: float = 7.5
+    selective_full_aperture_px: float = 10.5
+    selective_min_aperture_norm: float = 0.215
+    selective_full_aperture_norm: float = 0.275
+    selective_narrowing_vel_threshold: float = 0.075
+    selective_narrowing_aperture_ceiling: float = 0.255
+    selective_min_gaze_confidence: float = 0.42
+    selective_max_canthus_reproj_span_ratio: float = 0.042
+    selective_max_external_occlusion_fraction: float = 0.25
+    selective_iris_support_scale: float = 1.15
+    selective_iris_feather_scale: float = 1.42
+    selective_bleed_max_scale: float = 1.65
+    selective_bleed_err_floor_linear: float = 0.055
+    selective_residual_max_blend: float = 0.84
+    selective_residual_max_pos_delta_linear: float = 0.24
+    selective_residual_max_neg_delta_linear: float = 0.45
+    selective_glint_max_scale: float = 0.85
+    selective_glint_min_aperture_norm: float = 0.22
+    selective_glint_full_aperture_norm: float = 0.30
+    selective_max_weight_step_up: float = 0.65
+    selective_max_weight_step_down: float = 0.55
+    selective_severe_onset_score: float = 0.68
+    selective_bridge_single_frame_gap: bool = True
+    selective_bilateral_coupling: bool = True
+
     def validate(self) -> None:
-        if self.mode not in ("analytic", "external", "passive"):
+        if self.mode not in ("analytic", "selective", "external", "passive"):
             raise ValueError(f"Unsupported mode: {self.mode!r}")
         if self.external_fallback_policy not in (
             "analytic_blend",
@@ -754,6 +847,16 @@ class CorrectionConfig:
             raise ValueError(f"supersample must be in 1..4, got {self.supersample}")
         if self.focal_length_factor <= 0.1:
             raise ValueError("focal_length_factor must be > 0.1")
+        if not (0.0 < self.selective_exit_threshold <= self.selective_onset_threshold <= 1.0):
+            raise ValueError(
+                "Must satisfy 0 < selective_exit_threshold <= selective_onset_threshold <= 1"
+            )
+        if self.selective_full_defect_score < self.selective_onset_threshold:
+            raise ValueError(
+                "selective_full_defect_score must be >= selective_onset_threshold"
+            )
+        if not (0.0 < self.selective_residual_max_blend <= 1.0):
+            raise ValueError("selective_residual_max_blend must be in (0, 1]")
 
 
 def frame_sample_interval_for_fps(

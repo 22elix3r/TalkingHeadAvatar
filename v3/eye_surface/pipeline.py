@@ -21,8 +21,12 @@ from .contracts import (
     DEFAULT_NEUTRAL_PORTRAIT_PATH,
     EXPECTED_LANDMARKER_SHA256,
     EYE_SIDES,
+    REASON_PASSTHROUGH_NARROWING_LID,
+    REASON_RETAINED_CLEAN,
     SAMPLE_RATE_HZ,
     SCHEMA_VERSION,
+    STATUS_REPAIRED_SELECTIVE,
+    STATUS_REPAIRED_SELECTIVE_TRANSITION,
     BinocularCalibration,
     CameraIntrinsics,
     CorrectionConfig,
@@ -46,6 +50,14 @@ from .renderer import (
     FrameRenderResult,
     PhotometricAdaptationState,
     render_frame_eye_correction,
+)
+from .selective import (
+    ClipDefectBaseline,
+    EyeRoiPatch,
+    FrameRepairPlan,
+    assess_sequence_defects,
+    extract_frame_eye_patches,
+    schedule_selective_repair,
 )
 from .tracking import FaceTracker, MediaPipeFaceTracker, observe_frame
 
@@ -318,6 +330,19 @@ def _save_diagnostic_strip(
     return out_path
 
 
+def _contiguous_spans(indices: Sequence[int]) -> list[list[int]]:
+    if not indices:
+        return []
+    ordered = sorted(set(int(i) for i in indices))
+    spans: list[list[int]] = [[ordered[0], ordered[0]]]
+    for idx in ordered[1:]:
+        if idx == spans[-1][1] + 1:
+            spans[-1][1] = idx
+        else:
+            spans.append([idx, idx])
+    return spans
+
+
 def _frame_record_dict(
     frame_index: int,
     meta: VideoMetadata,
@@ -354,6 +379,10 @@ def _frame_record_dict(
         "applied_gaze": applied_gaze.to_dict(),
         "render_applied": result.applied,
         "render_status": result.status,
+        "exact_passthrough_pre_encode": bool(result.exact_passthrough_pre_encode),
+        "reason_codes": list(result.reason_codes),
+        "frame_defect_score": float(result.frame_defect_score),
+        "temporal_repair_weight": float(result.temporal_repair_weight),
         "outside_eye_changed_pixels": result.outside_eye_changed_pixels,
         "outside_eye_max_abs_diff": result.outside_eye_max_abs_diff,
         "inside_eye_changed_pixels": result.inside_eye_changed_pixels,
@@ -374,6 +403,8 @@ class EyeSurfaceCorrector:
         self.calibration = calibration
         self.config = config or CorrectionConfig()
         self.config.validate()
+        self.last_defect_baseline: ClipDefectBaseline | None = None
+        self.last_repair_plans: list[FrameRepairPlan] | None = None
 
     def process_frame_sequence(
         self,
@@ -414,28 +445,64 @@ class EyeSurfaceCorrector:
         analytic_gazes = stabilize_gaze_sequence(
             raw_fits, observations, self.calibration, self.config
         )
-        out_frames: list[np.ndarray] = []
-        results: list[FrameRenderResult] = []
-        applied_gazes: list[GazeState] = []
-        p_state = PhotometricAdaptationState()
-
-        for idx, (rgb, obs, a_gaze) in enumerate(
-            zip(frames_rgb, observations, analytic_gazes, strict=True)
+        resolved_gazes: list[GazeState] = []
+        enabled_flags: list[bool] = []
+        for idx, (obs, a_gaze) in enumerate(
+            zip(observations, analytic_gazes, strict=True)
         ):
             ext = None if external_controls is None else external_controls.get(idx)
-            gaze_use, enabled = resolve_frame_gaze(
+            g_use, enabled = resolve_frame_gaze(
                 obs, a_gaze, ext, self.calibration, self.config
             )
+            resolved_gazes.append(g_use)
+            enabled_flags.append(enabled)
+
+        repair_plans: list[FrameRepairPlan] | None = None
+        self.last_defect_baseline = None
+        self.last_repair_plans = None
+        if self.config.mode == "selective":
+            patches_by_frame = [
+                extract_frame_eye_patches(rgb, obs)
+                for rgb, obs in zip(frames_rgb, observations, strict=True)
+            ]
+            measurements, baseline = assess_sequence_defects(
+                patches_by_frame,
+                observations,
+                raw_fits,
+                resolved_gazes,
+                enabled_flags,
+                self.calibration,
+                intrinsics,
+                self.config,
+                external_controls=external_controls,
+            )
+            repair_plans = schedule_selective_repair(
+                measurements, observations, self.calibration, self.config
+            )
+            self.last_defect_baseline = baseline
+            self.last_repair_plans = repair_plans
+
+        out_frames: list[np.ndarray] = []
+        results: list[FrameRenderResult] = []
+        p_state = PhotometricAdaptationState()
+
+        for idx, (rgb, obs, g_use, enabled) in enumerate(
+            zip(frames_rgb, observations, resolved_gazes, enabled_flags, strict=True)
+        ):
+            ext = None if external_controls is None else external_controls.get(idx)
+            plan = None if repair_plans is None else repair_plans[idx]
             res = render_frame_eye_correction(
                 rgb,
                 obs,
-                gaze_use,
+                g_use,
                 self.calibration,
                 intrinsics,
                 config=self.config,
                 external_control=ext,
                 correction_enabled=enabled,
                 photometric_state=p_state,
+                repair_plan=plan,
+                raw_fit=raw_fits[idx],
             )
             if res.outside_eye_changed_pixels != 0:
                 raise EyeSurfaceError(
@@ -444,9 +511,8 @@ class EyeSurfaceCorrector:
                 )
             out_frames.append(res.rgb_u8)
             results.append(res)
-            applied_gazes.append(gaze_use)
 
-        return out_frames, results, observations, applied_gazes
+        return out_frames, results, observations, resolved_gazes
 
 
 def process_video_clip(
@@ -522,6 +588,7 @@ def process_video_clip(
         # Pass 1: Track every frame sequentially and retain bounded high-confidence open candidates
         observations: list[FrameObservation] = []
         open_candidates: list[tuple[int, np.ndarray, FrameObservation]] = []
+        patches_by_frame: list[dict[str, EyeRoiPatch]] = []
         max_pool = max(48, cfg.max_calibration_frames * 3)
         prev_pose = None
 
@@ -537,6 +604,8 @@ def process_video_clip(
             )
             prev_pose = obs.head_pose if obs.geometry_trusted else None
             observations.append(obs)
+            if cfg.mode == "selective":
+                patches_by_frame.append(extract_frame_eye_patches(rgb, obs))
 
             if loaded_calib is None and obs.geometry_trusted:
                 el = obs.eyes["image_left"]
@@ -579,6 +648,33 @@ def process_video_clip(
             for obs in observations
         ]
         analytic_gazes = stabilize_gaze_sequence(raw_fits, observations, calibration, cfg)
+        resolved_gazes: list[GazeState] = []
+        enabled_flags: list[bool] = []
+        for frame_idx, (obs, a_gaze) in enumerate(
+            zip(observations, analytic_gazes, strict=True)
+        ):
+            ext = ext_map.get(frame_idx)
+            g_use, enabled = resolve_frame_gaze(obs, a_gaze, ext, calibration, cfg)
+            resolved_gazes.append(g_use)
+            enabled_flags.append(enabled)
+
+        repair_plans: list[FrameRepairPlan] | None = None
+        defect_baseline: ClipDefectBaseline | None = None
+        if cfg.mode == "selective":
+            measurements, defect_baseline = assess_sequence_defects(
+                patches_by_frame,
+                observations,
+                raw_fits,
+                resolved_gazes,
+                enabled_flags,
+                calibration,
+                intr_eff,
+                cfg,
+                external_controls=ext_map or None,
+            )
+            repair_plans = schedule_selective_repair(
+                measurements, observations, calibration, cfg
+            )
 
         # Pass 2: Render strictly inside visible apertures, verify invariance, encode output MP4
         dump_set = {int(i) for i in dump_frames}
@@ -588,14 +684,22 @@ def process_video_clip(
         p_state = PhotometricAdaptationState()
 
         status_counts: dict[str, int] = {}
+        reason_code_counts: dict[str, int] = {}
         trust_fail_frames: list[int] = []
         low_iris_conf_frames: list[int] = []
+        repaired_frame_indices: list[int] = []
         outside_changed_total = 0
         outside_max_diff = 0
         inside_diffs: list[float] = []
+        residual_area_fracs: list[float] = []
         canthus_errs: list[float] = []
         gaze_reproj_errs: list[float] = []
         applied_count = 0
+        exact_passthrough_count = 0
+        retained_clean_count = 0
+        repaired_selective_count = 0
+        max_glint_boost_repaired = 0
+        max_glint_boost_narrowing = 0
 
         enc_cmd = _encoder_cmd(out_path, in_path, meta, crf=crf)
         with (
@@ -611,10 +715,10 @@ def process_video_clip(
                 obs = observations[frame_idx]
                 raw_fit = raw_fits[frame_idx]
                 a_gaze = analytic_gazes[frame_idx]
+                applied_gaze = resolved_gazes[frame_idx]
+                enabled = enabled_flags[frame_idx]
                 ext = ext_map.get(frame_idx)
-                applied_gaze, enabled = resolve_frame_gaze(
-                    obs, a_gaze, ext, calibration, cfg
-                )
+                plan = None if repair_plans is None else repair_plans[frame_idx]
                 res = render_frame_eye_correction(
                     src_rgb,
                     obs,
@@ -625,6 +729,8 @@ def process_video_clip(
                     external_control=ext,
                     correction_enabled=enabled,
                     photometric_state=p_state,
+                    repair_plan=plan,
+                    raw_fit=raw_fit,
                 )
                 if res.outside_eye_changed_pixels != 0:
                     raise EyeSurfaceError(
@@ -649,9 +755,45 @@ def process_video_clip(
                 trace_fp.write(json.dumps(to_jsonable(rec)) + "\n")
 
                 status_counts[res.status] = status_counts.get(res.status, 0) + 1
+                for rc in res.reason_codes:
+                    reason_code_counts[rc] = reason_code_counts.get(rc, 0) + 1
+                if res.exact_passthrough_pre_encode:
+                    exact_passthrough_count += 1
+                if res.status == REASON_RETAINED_CLEAN:
+                    retained_clean_count += 1
+                if res.status in (
+                    STATUS_REPAIRED_SELECTIVE,
+                    STATUS_REPAIRED_SELECTIVE_TRANSITION,
+                ):
+                    repaired_selective_count += 1
                 if res.applied:
                     applied_count += 1
+                    repaired_frame_indices.append(frame_idx)
                     inside_diffs.append(res.inside_eye_mean_abs_diff)
+                    eye_fracs = [
+                        res.eyes[s].residual_area_fraction
+                        for s in EYE_SIDES
+                        if res.eyes[s].applied
+                    ]
+                    if eye_fracs:
+                        residual_area_fracs.append(float(np.mean(eye_fracs)))
+                    max_glint_boost_repaired = max(
+                        max_glint_boost_repaired,
+                        max(res.eyes[s].glint_max_boost_u8 for s in EYE_SIDES),
+                    )
+                for s in EYE_SIDES:
+                    ed = res.eyes[s]
+                    if (
+                        ed.status == REASON_PASSTHROUGH_NARROWING_LID
+                        or (
+                            obs.eyes
+                            and s in obs.eyes
+                            and obs.eyes[s].aperture_norm < cfg.selective_min_aperture_norm
+                        )
+                    ):
+                        max_glint_boost_narrowing = max(
+                            max_glint_boost_narrowing, ed.glint_max_boost_u8
+                        )
                 if not obs.geometry_trusted:
                     trust_fail_frames.append(frame_idx)
                 if obs.eyes and min(
@@ -672,6 +814,7 @@ def process_video_clip(
                 raise EyeSurfaceError(f"ffmpeg encode failed with exit code {rc}")
 
         out_meta = probe_video_metadata(out_path)
+        n_proc = len(observations)
         summary: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "mode": cfg.mode,
@@ -679,12 +822,19 @@ def process_video_clip(
             "input_video_sha256": sha256_file(in_path),
             "output_video": out_meta.to_dict(),
             "output_video_sha256": sha256_file(out_path),
-            "frames_processed": len(observations),
+            "frames_processed": n_proc,
             "frames_applied": applied_count,
+            "frames_retained_exact_pre_encode": exact_passthrough_count,
+            "frames_retained_clean": retained_clean_count,
+            "frames_repaired_selective": repaired_selective_count,
+            "selective_fraction_repaired": float(applied_count) / max(1, n_proc),
+            "repaired_frame_indices": repaired_frame_indices,
+            "repaired_spans": _contiguous_spans(repaired_frame_indices),
             "frames_untrusted_geometry": len(trust_fail_frames),
             "untrusted_frame_indices": trust_fail_frames,
             "low_iris_confidence_frame_indices": low_iris_conf_frames,
             "status_counts": status_counts,
+            "reason_code_counts": reason_code_counts,
             "pre_encode_outside_eye_changed_pixels_total": outside_changed_total,
             "pre_encode_outside_eye_max_abs_diff": outside_max_diff,
             "pre_encode_outside_eye_invariant_ok": outside_changed_total == 0,
@@ -706,6 +856,14 @@ def process_video_clip(
             ),
             "mean_inside_eye_abs_diff_u8": (
                 float(np.mean(inside_diffs)) if inside_diffs else 0.0
+            ),
+            "mean_residual_area_fraction": (
+                float(np.mean(residual_area_fracs)) if residual_area_fracs else 0.0
+            ),
+            "max_glint_boost_u8_repaired": int(max_glint_boost_repaired),
+            "max_glint_boost_u8_narrowing": int(max_glint_boost_narrowing),
+            "defect_baseline": (
+                None if defect_baseline is None else defect_baseline.to_dict()
             ),
             "calibration": {
                 "character_id": calibration.character_id,
@@ -764,13 +922,24 @@ def inspect_diagnostics(diagnostics_path: Path) -> dict[str, Any]:
         "mode": summary["mode"],
         "frames_processed": summary["frames_processed"],
         "frames_applied": summary["frames_applied"],
+        "frames_retained_exact_pre_encode": summary.get(
+            "frames_retained_exact_pre_encode",
+            summary["frames_processed"] - summary["frames_applied"],
+        ),
+        "frames_retained_clean": summary.get("frames_retained_clean", 0),
+        "repaired_frame_indices": summary.get("repaired_frame_indices", []),
+        "repaired_spans": summary.get("repaired_spans", []),
         "frames_untrusted_geometry": summary["frames_untrusted_geometry"],
         "status_counts": summary["status_counts"],
+        "reason_code_counts": summary.get("reason_code_counts", {}),
         "pre_encode_outside_eye_invariant_ok": summary[
             "pre_encode_outside_eye_invariant_ok"
         ],
         "timebase_preserved_ok": summary["timebase_preserved_ok"],
         "mean_canthus_reproj_error_px": summary["mean_canthus_reproj_error_px"],
+        "mean_residual_area_fraction": summary.get("mean_residual_area_fraction", 0.0),
+        "max_glint_boost_u8_repaired": summary.get("max_glint_boost_u8_repaired", 0),
+        "max_glint_boost_u8_narrowing": summary.get("max_glint_boost_u8_narrowing", 0),
         "bridged_while_visible_frames": smear_candidates,
         "top_changed_frames": [
             {"frame_index": idx, "mean_abs_diff_u8": diff, "status": st}

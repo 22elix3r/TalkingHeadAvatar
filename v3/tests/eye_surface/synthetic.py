@@ -55,7 +55,13 @@ class SyntheticFrameSpec:
     left_aperture_scale: float = 1.0  # 1.0 = wide open, 0.0 = closed
     right_aperture_scale: float = 1.0
     smear_irises: bool = False  # simulates b_77_512 frames 252-253 iris smear near blink
+    smear_severity: float = 1.0  # [0, 1] smear blend strength when smear_irises=True
+    smear_iris_only: bool = False  # confine smear blur/wash to iris+limbus region
     smear_iris_shift_px: tuple[float, float] = (3.5, 2.2)
+    smear_iris_right_shift_px: tuple[float, float] | None = None
+    landmark_jitter_left_px: tuple[float, float] = (0.0, 0.0)
+    landmark_jitter_right_px: tuple[float, float] = (0.0, 0.0)
+    catchlight_strength: float = 0.48
     external_occluder_side: str | None = None  # "image_left", "image_right", or "both"
     occluder_rgb_u8: tuple[int, int, int] = (20, 220, 40)
     occluder_fraction: float = 0.75
@@ -261,13 +267,26 @@ def synthesize_frame(
 
         if spec.smear_irises and not render_clean_truth:
             # Corrupt tracked iris landmarks to mimic smeared/squashed near-blink tracking
-            shift = np.asarray(spec.smear_iris_shift_px, dtype=np.float64)
+            raw_shift = (
+                spec.smear_iris_right_shift_px
+                if (side == "image_right" and spec.smear_iris_right_shift_px is not None)
+                else spec.smear_iris_shift_px
+            )
+            shift = np.asarray(raw_shift, dtype=np.float64) * float(spec.smear_severity)
             lms[topo.iris_center] = iris_center_2d + shift
-            squashed = (ring_2d - iris_center_2d[None, :]) * np.array([[1.45, 0.42]])
+            sq_x = 1.0 + 0.45 * float(spec.smear_severity)
+            sq_y = 1.0 - 0.58 * float(spec.smear_severity)
+            squashed = (ring_2d - iris_center_2d[None, :]) * np.array([[sq_x, sq_y]])
             lms[list(topo.iris_contour)] = iris_center_2d[None, :] + shift[None, :] + squashed
         else:
-            lms[topo.iris_center] = iris_center_2d
-            lms[list(topo.iris_contour)] = ring_2d
+            jitter = np.asarray(
+                spec.landmark_jitter_left_px
+                if side == "image_left"
+                else spec.landmark_jitter_right_px,
+                dtype=np.float64,
+            )
+            lms[topo.iris_center] = iris_center_2d + jitter
+            lms[list(topo.iris_contour)] = ring_2d + jitter[None, :]
 
         # Ray-trace the 3D eyeball inside the visible lid aperture
         spline = EyelidApertureSpline(up_2d, lo_2d)
@@ -321,13 +340,28 @@ def synthesize_frame(
                     0.0,
                     1.0,
                 ).astype(np.float32)
-                spec_val = (0.48 * np.power(ndoth, 220.0) * lid_vis).astype(np.float32)
+                spec_val = (
+                    float(spec.catchlight_strength) * np.power(ndoth, 220.0) * lid_vis
+                ).astype(np.float32)
                 eye_lin = np.clip(lit + spec_val[..., None], 0.0, 1.0)
 
                 if spec.smear_irises and not render_clean_truth:
                     # Simulate strong horizontal/vertical smear + dark wash across aperture
-                    eye_lin = cv2.GaussianBlur(eye_lin, (15, 7), 4.5)
-                    eye_lin = np.clip(0.55 * eye_lin + 0.18, 0.0, 1.0)
+                    sev = float(np.clip(spec.smear_severity, 0.0, 1.0))
+                    smeared = cv2.GaussianBlur(eye_lin, (15, 7), 4.5)
+                    smeared = np.clip(0.55 * smeared + 0.18, 0.0, 1.0)
+                    if spec.smear_iris_only:
+                        theta_s = np.arccos(np.clip(q_eye[..., 2], -1.0, 1.0))
+                        u_s = np.clip(
+                            (theta_s - ANATOMICAL_IRIS_HALF_ANGLE_RAD * 1.05)
+                            / (ANATOMICAL_IRIS_HALF_ANGLE_RAD * 0.30),
+                            0.0,
+                            1.0,
+                        )
+                        s_w = (1.0 - u_s * u_s * (3.0 - 2.0 * u_s)).astype(np.float32) * sev
+                        eye_lin = (1.0 - s_w[..., None]) * eye_lin + s_w[..., None] * smeared
+                    else:
+                        eye_lin = (1.0 - sev) * eye_lin + sev * smeared
 
                 roi = img_lin[y0:y1, x0:x1]
                 a = np.where(active, ap_eval.alpha, 0.0)[..., None]

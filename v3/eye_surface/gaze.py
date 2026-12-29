@@ -361,7 +361,8 @@ def stabilize_gaze_sequence(
         if c_val >= cfg.min_gaze_trust_confidence:
             trusted[i] = True
 
-    # Reject isolated 1-frame open-eye spikes (e.g., transient single-frame iris glitch)
+    # Reject isolated 1-frame open-eye spikes and uncorroborated jumps immediately
+    # entering an untrusted/blink interval (e.g., pre-blink smear drift like b_77_512 frame 252).
     if not cfg.causal and n >= 3:
         for i in range(1, n - 1):
             if trusted[i] and trusted[i - 1] and trusted[i + 1]:
@@ -384,6 +385,29 @@ def stabilize_gaze_sequence(
                 ):
                     trusted[i] = False
                     eff_conf[i] *= 0.25
+
+        # Walk backward so a 1-2 frame pre-blink uncorroborated drift chain right before
+        # a blink/untrusted span (e.g. frame 252 -> 253 -> 254 -> 255) bridges from the
+        # last stable open fixation instead of locking onto the pre-blink smear jump.
+        for i in range(n - 2, 0, -1):
+            if trusted[i] and trusted[i - 1] and (not trusted[i + 1]):
+                d_prev = math.hypot(
+                    fits[i].yaw_deg - fits[i - 1].yaw_deg,
+                    fits[i].pitch_deg - fits[i - 1].pitch_deg,
+                )
+                if d_prev >= cfg.saccade_threshold_deg:
+                    next_corroborates = (
+                        fits[i + 1].valid
+                        and fits[i + 1].disparity_deg < 3.0
+                        and math.hypot(
+                            fits[i + 1].yaw_deg - fits[i].yaw_deg,
+                            fits[i + 1].pitch_deg - fits[i].pitch_deg,
+                        )
+                        < 0.5 * cfg.saccade_threshold_deg
+                    )
+                    if not next_corroborates:
+                        trusted[i] = False
+                        eff_conf[i] *= 0.25
 
     # Pass 1: Smooth strictly over trusted frames with saccade-preserving reset
     smooth_yaw = np.full(n, neutral_yaw, dtype=np.float64)
@@ -592,7 +616,9 @@ def resolve_frame_gaze(
     cfg = config or CorrectionConfig()
     if cfg.mode == "passive":
         return analytic_gaze, False
-    if cfg.mode == "analytic" or external_control is None:
+    if cfg.mode == "analytic":
+        return analytic_gaze, True
+    if external_control is None:
         return analytic_gaze, True
 
     external_control.validate()
