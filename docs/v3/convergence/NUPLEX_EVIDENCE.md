@@ -103,3 +103,67 @@ A win over the current prototype is insufficient for Nora parity. The supplied i
 2. Public engineering and API clues supported several possible architectures. Removed claims that an API control, a job listing, pixel dimensions, pricing or a founder's publications identify the renderer.
 3. Excluded the caption band from shoulder measurements and used all valid speech packets in the timing comparison. Removed speculative claims that readback caused the observed stall.
 4. Identified a hard information gap in autonomous listening. Proposed a test for whether counterfactual behavior supervision adds anything over a simpler caller-conditioned model. No implementation, training, character generation or hosted session was performed.
+
+## 6. Additional evidence from the published Emma charts and client
+
+A second review recovered evidence missing from the initial summary. The [Emma article](https://www.nuancelabs.ai/research/meet-emma-the-first-nuplex-persona) initially renders its latency tab. For reproducibility, the [page component](https://framerusercontent.com/sites/2ldz8dCUvWiBecC0HOmEIq/KDXZt1ohn.CRziHgNc.mjs) reviewed on 29 December 2026 has SHA-256 `fdf861780bb76c8857ff14356e66ccaf1cf22494d374e99e850230452cf5d3fb`. Read the populated tab blocks and their linked figures. Exclude placeholder text, drafts and inactive defaults. These are laboratory reports about Emma and Nuplex 1.0. They have no independent replication here.
+
+### What the statistics actually measure
+
+The [speech timing figure](https://framerusercontent.com/images/en2pGx6jxWB5gPZd4uaYySK2sEA.webp) labels overlap with the human distribution at 89% for Nuplex 1.0, 35% PersonaPlex, 32% GPT-Live, 17% Moshi and 6% Gemini Live. Both very early and late responses can have low overlap. The graph does not measure correctness, simultaneous GPU load, audiovisual presentation or end-to-end tail latency. Do not convert the mode of a plotted curve into a response target.
+
+The [visual reaction figure](https://framerusercontent.com/images/d9G7DA35YqEj6pbwleAeUZI8sJQ.webp) is conditional on visible movement before the reply. The lab derived the timing with facial landmarks, used one tester in staging for Emma and studio material for the people, and placed outlying values in edge bins. Read the two denominators separately.
+
+| Lab observation | Emma | People |
+|---|---:|---:|
+| Visible reaction before speaking near a turn end | 59% | 94% |
+| Among those turns, median onset relative to caller finishing | −400 ms | −240 ms |
+| Listening nods, smiles, brow raises, head shakes per minute | 3.7 / 3.4 / 4.4 / 0.0 | 5.4 / 4.1 / 6.4 / 0.1 |
+| Visual acknowledgments overlapping words | 87% | 74% |
+| Looking toward partner while talking / listening | 81% / 98% | 59% / 93% |
+| Glances away per minute of talking and typical duration | 14.2 and 0.5 s | 12.8 and 0.7 s |
+| Gaze back by turn end after looking away | 88% | 85% |
+
+An avatar could react early on fewer turns and still have a more negative median in that subset. A periodic idle generator might even score well on first movement. For V3, annotate cue time, physical motion onset, semantic relevance, and whether a reaction was warranted on **all** eligible turns. Report missed opportunities and false reactions alongside timing. Compare against shuffled cues and matched non-events. Test gaze return around floor transfers separately from raw time spent looking at the camera. Matching counts alone is insufficient.
+
+### Evidence ledger by subsystem
+
+| Subsystem | Source and observation | Boundary for inference or a local test |
+|---|---|---|
+| Sensing | [API flow](https://docs.nuancelabs.ai/reference/how-it-works) carries camera and microphone alongside return video and sound. | The interface allows visual conditioning. Compare a visible correction, a covered lens and a silent unchanged scene. |
+| Synchronization | [JS SDK 0.44.0](https://registry.npmjs.org/@nuancelabs/js-sdk/-/js-sdk-0.44.0.tgz) includes a clock ping and reply with receipt and transmit timestamps, output readiness, receiver statistics and layer fallback. | Client timestamps alone cannot locate model inference or acoustic output. Measure both device boundaries. |
+| Tokens | The [lab homepage](https://www.nuancelabs.ai/) describes autoregressive prediction of audio and visual tokens as its modeling direction. | No public assignment of token rates, quantizers, spatial grid, decoding order or layer sharing to Nora. A token can represent movement, appearance or both. |
+| Memory | [API memory recipe](https://docs.nuancelabs.ai/recipes/memory) requires the application to supply previous conversation notes. | Cross-session persistence differs from a within-call cache. Evaluate forgotten corrections over ten minutes separately. |
+| Language | [Emma's FAQ](https://www.nuancelabs.ai/research/meet-emma-the-first-nuplex-persona) describes interchangeable reasoning. [Delegation](https://docs.nuancelabs.ai/recipes/your-own-agent) can supply outside results. | Delay a result, then change it mid-sentence. Check whether visual acknowledgment remains timely and the eventual spoken claim follows the correction. |
+| Speech | [Events](https://docs.nuancelabs.ai/reference/events) distinguishes completed, interrupted and revised output. [Conversation management](https://docs.nuancelabs.ai/guides/events) distinguishes appending information for later from revising a reply in progress. | Replay identical updates with finish and revise policies. Compare actual last word, resumed content, mouth release and head velocity. A revision API does not prove token-level editing. |
+| Rendering | [Settings](https://docs.nuancelabs.ai/reference/session-settings) exposes expressiveness. The SDK recognizes green screen and alpha options. | Compare fixed lines at three expression levels and inspect hair and collar boundaries. A matte can come from downstream segmentation. These options cannot identify the renderer. |
+| Training | [Emma research](https://www.nuancelabs.ai/research/meet-emma-the-first-nuplex-persona) describes recording active and listening behavior. [API data policy](https://docs.nuancelabs.ai/data) excludes customer API conversations from training. | Keep the API policy separate from original studio data and other products. Unknown losses and coverage. |
+| Performer | [Nora announcement](https://www.youtube.com/watch?v=x_U7etyRWhM) credits acting. | A photograph supplies appearance at one instant. The decisive experiment varies performance evidence independently from still-image quality. |
+| Post-training | [Emma article](https://www.nuancelabs.ai/research/meet-emma-the-first-nuplex-persona) discusses character behavior and post-training. | No evidence of a specific reward algorithm. Challenge inappropriate agreement and excessive smiling under bad news. |
+| Serving | [API startup](https://docs.nuancelabs.ai/reference/how-it-works) permits roughly half a minute of preparation. [Capacity rules](https://docs.nuancelabs.ai/limits) allow rejection. | Measure cold preparation, warm join and steady conversation separately. A hosted capacity limit gives no device count. |
+| Latency | Speech distribution and conditional reaction figures above. | Reproduce the definitions for comparison, add false starts, interruption tails and time to useful aligned output. |
+| Compute | Five reported Emma deliveries at 704×640×25 imply 11.26 million pixels/s against 27.65 million for 720p30. | The ratio is 2.45× in delivered pixels only. Compare a lower-resolution moving region composited at 720p30 to native full-frame synthesis at matched face scale. Keep the final playback requirement unchanged. |
+
+### A client-side clue with a practical consequence
+
+The npm archive above has SHA-256 `3e95786d8c8afd2e20a22ae530fd71bae54af23f985b5220fd2065431000b864`. Inspect package/index.js as text, especially lines 864–1014, 1198–1275, 2071–2085, 2524, 3068–3079 and 3246. The LiveKit client can detect sustained full-layer rates below 12 fps over three one-second checks. Its separate audio backlog recovery is **opt-in**, defaulting to false. With recovery enabled it samples every 500 ms, compares the change in accumulated delay per emitted item with the target, and after two successive excesses above 300 ms can unsubscribe and resubscribe to audio, subject to cooldown. The later true entry in the option-name registry only marks a recognized option.
+
+This is evidence of engineering for impaired playback. It is too slow to serve as a 200 ms interrupt mechanism and could lose words. V3 must preserve active speech and discard only invalidated epochs. Test that contract at the receiver under delayed packets and device stalls. No claim is made about which recovery settings were used for Emma or Nora.
+
+### Competing information flows
+
+The arrows illustrate executable hypotheses for experiments. No diagram is a recovered Nuance model. The first two differ in what the renderer can see. The third can reproduce several signatures of the first two with independent decoders. The fourth can coexist with any of them.
+
+    A   caller A/V + outgoing history → shared recurrent predictor ↔ language
+                                      → synchronized speech and visual tokens → decoders
+
+    B   caller A/V → dialogue and voice ↔ intent, gaze, posture and articulation state
+                                      → character deformation + appearance decoder
+                       voice samples → presentation clock → synchronized display
+
+    C   caller A/V → floor policy → language → streaming speech → conditional video blocks
+                           └──────────── context and listening state ────────────┘
+
+    D   whole script → phrase and expression plan → any decoder above → selected introduction
+
+For our own versions, replay the exact same committed audio under different valid caller histories and remove the direct caller link to the renderer. Then keep the prefix identical and replace the unseen suffix, including the timing of a negation. Require identical pre-divergence causal outputs with fixed seeds, apart from declared committed outgoing acoustic context. Test one-word revisions both inside a block and at its boundary. A boundary-dependent delay can suggest chunking but could also arise in transport. Whole-script advantages that disappear with incremental input quantify the gap between a presentation and a call. These tests can reject particular implementations. Input/output behavior alone cannot uniquely recover private model weights or topology.
