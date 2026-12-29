@@ -2,7 +2,13 @@
 
 **Next milestone — prove the shot with one approved fictional adult.** The current checkout has standalone experiments and an initial two-process GPU benchmark. It has no live audio-to-face driver, microphone conversation, streaming browser delivery or verified interruption at the speakers. The [V3 plan](../V3_ONE_AVATAR_PLAN.md) and [trial protocol](../docs/v3/TRIALS.md) define the exit criteria.
 
-## Current R1 trial • audio-driven video
+## Current R1 • six offline Pro takes
+
+The Pro digest passed. See [branch experiments and eye review](../docs/v3/BRANCHED_PERFORMANCE.md) and the [reproduction commands](../docs/v3/VIDEO_CEILING.md). The user prefers the overall appearance of B seed 77 to the previous approach and flags temporal eye instability. Inspect frames 59–75 and 252–253 of `v3/artifacts/flashhead/b_77_512/take.mp4`. The next test separates blink duration, gaze and texture from chunk boundaries. No accepted visual or live gate.
+
+All six takes completed with validated 25 Hz events. The warm greeting at 720 square used an additional `--size 720` run. The interrupted audition seed 77 and 720 greeting were rerun from the start. Maximum sampled whole-device use was 8,919 MiB across 512 runs and 11,593 MiB for the 720 greeting. Group throughput from audio features through CPU RGB was 4.81–4.90 fps at 512 and 2.18 fps at 720, excluding encode and concurrent speech. Changing resolution changed the gesture too. The 720 greeting still has heavy lids. Use Pro for offline study only.
+
+## Prior setup • audio-driven video
 
 The user rejected the revised FLEX-1 take. Resume with the [video comparison and exact commands](../docs/v3/VIDEO_CEILING.md) after the FlashHead Pro download. The main weights still need a complete digest check. Speech features and an isolated VAE round trip ran on the 4070 Ti SUPER. There is no generated Pro clip or full-model memory measurement yet. Keep the original B comparison and the reference-voice audition separate. The 25 Hz diagnostic path leaves the 30 Hz default intact.
 
