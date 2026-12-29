@@ -11,7 +11,7 @@ import subprocess
 
 import pytest
 
-from v3.live_browser.protocol import SAMPLES_PER_TICK, TickPacket, encode_tick_frame
+from v3.live_browser.protocol import SAMPLES_PER_TICK, TickPacket, encode_tick_frame, validate_client_message
 
 TESTS_DIR = Path(__file__).resolve().parent
 JS_TEST_FILE = TESTS_DIR / "test_js_playout.mjs"
@@ -77,3 +77,37 @@ def test_python_to_js_binary_wire_parity() -> None:
     assert decoded["firstSample"] == -12345
     assert decoded["lastSample"] == -12345
     assert decoded["jpegHex"] == jpeg.hex()
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node binary not installed")
+def test_js_terminal_decode_error_event_matches_python_protocol() -> None:
+    """Verify the playout_error client_event produced by JS PlayoutController validates in Python."""
+    script = (
+        f"import {{ PlayoutController, SAMPLES_PER_TICK }} from {json.dumps(PLAYOUT_CORE_JS.as_uri())};\n"
+        "const ctrl = new PlayoutController({ disposeBitmap: () => {} });\n"
+        "ctrl.onSessionStarted({ sessionId: 'parity', epoch: 0, maxUnackedTicks: 6 });\n"
+        "ctrl.onWorkletStatus({ epoch: 0, playedSample: 3300, lastPlayedTickPts: 1600, "
+        "hasPlayedAnySample: true, outputSampleRate: 48000 }, 500, 0);\n"
+        "const gen = ctrl.decodeGeneration;\n"
+        "let lastRes = null;\n"
+        "for (let i = 0; i < 6; i += 1) {\n"
+        "  lastRes = ctrl.onDecodeError({ generation: gen, epoch: 0, pts: i * SAMPLES_PER_TICK, "
+        "message: 'corrupt jpeg' });\n"
+        "}\n"
+        "console.log(JSON.stringify(lastRes.clientEvent));\n"
+    )
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"node event parity script failed: {proc.stderr}"
+    raw_event = json.loads(proc.stdout)
+    validated = validate_client_message(raw_event)
+    assert validated["type"] == "client_event"
+    assert validated["event"] == "playout_error"
+    assert validated["epoch"] == 0
+    assert validated["pts"] == 5 * SAMPLES_PER_TICK
+    assert validated["played_sample"] == 3300.0
+    assert validated["queued_audio_ms"] == 0.0

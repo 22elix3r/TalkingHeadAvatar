@@ -95,6 +95,7 @@ function updateControlsAndBadges() {
   el.callToggleBtn.dataset.mode = isActiveCall ? "end" : "start";
   el.callToggleBtn.disabled = phase === "ending";
   el.callToggleBtn.setAttribute("aria-pressed", String(isActiveCall));
+  el.errorRetryBtn.disabled = phase === "ending";
 
   el.speechInput.disabled = !isLive;
   el.speakBtn.disabled = !isLive || el.speechInput.value.trim().length === 0;
@@ -135,7 +136,10 @@ function updateControlsAndBadges() {
     pillState = "error";
     pillLabel = "Error";
   } else if (phase === "live") {
-    if (diag.awaitingServerEpoch) {
+    if (diag.terminalDecodeFailure) {
+      pillState = "error";
+      pillLabel = "Decode error";
+    } else if (diag.awaitingServerEpoch) {
       pillState = "warn";
       pillLabel = "Switching";
     } else if (diag.videoStale) {
@@ -181,7 +185,8 @@ function renderDiagnostics() {
     ["Clock drift", c.clockDriftPpm === null ? "—" : `${fmtNum(c.clockDriftPpm, 1)} ppm`],
     ["Frames rx / dec / shown", `${c.receivedTicks} / ${c.decodedFrames} / ${c.presentedFrames}`],
     ["Distinct frames", `${c.distinctFrameCount} (adj dup ${c.identicalAdjacentFrames})`],
-    ["Late drops / fenced", `${c.videoFramesDroppedLate} / ${c.stalePacketsDropped} (aborted dec ${c.abortedInFlightDecodes})`],
+    ["Drops (late / dup / ovf)", `${c.videoFramesDroppedLate} / ${c.videoFramesDroppedDuplicate} / ${c.videoQueueOverflowDrops}`],
+    ["Fenced / decode errs", `${c.stalePacketsDropped} (aborted ${c.abortedInFlightDecodes}) / ${c.decodeErrors} (unacked ${c.failedUnackedDecodes})`],
     ["First paired speech", fmtMs(c.lastFirstPairedMs)],
     ["Interrupt local flush", fmtMs(c.lastLocalCutoffMs)],
     ["Epoch RTT / handover", `${fmtMs(c.lastServerEpochRttMs)} / ${fmtMs(c.lastHandoverGapMs)}`],
@@ -267,13 +272,33 @@ async function initAudioFromGesture() {
   appState.workletNode = node;
 }
 
+function handleTerminalPlayoutFailure(errRes) {
+  if (appState.phase !== "live") {
+    return;
+  }
+  const message =
+    (errRes.error && errRes.error.message) ||
+    "Video decoding failed for all unacknowledged frames. Press Retry to reconnect.";
+  if (errRes.clientEvent) {
+    sendJson(errRes.clientEvent);
+  }
+  showError(message, { recoverable: true });
+  teardownCall({ nextPhase: "error", notifyServer: true });
+}
+
 function handleBinaryTick(arrayBuffer) {
   let result;
   try {
     result = controller.onBinaryPacket(arrayBuffer);
   } catch (err) {
-    controller.onDecodeError();
-    showError(`Malformed media packet: ${err.message}`, { recoverable: true });
+    const errRes = controller.onDecodeError({
+      message: err && typeof err.message === "string" ? err.message : "Malformed media packet",
+    });
+    if (errRes.terminal && errRes.newlyTerminal) {
+      handleTerminalPlayoutFailure(errRes);
+    } else {
+      showError(`Malformed media packet: ${err.message}`, { recoverable: true });
+    }
     return;
   }
 
@@ -287,23 +312,37 @@ function handleBinaryTick(arrayBuffer) {
   }
 
   const decodeStart = performance.now();
-  const blob = new Blob([packet.jpegBytes], { type: "image/jpeg" });
-  createImageBitmap(blob)
-    .then((bitmap) => {
-      const decodeMs = Math.max(0, performance.now() - decodeStart);
-      controller.onFrameDecoded({
-        generation: decodeGeneration,
-        epoch: packet.epoch,
-        pts: packet.pts,
-        listening: packet.listening,
-        validSamples: packet.validSamples,
-        bitmap,
-        decodeMs,
-      });
-    })
-    .catch(() => {
-      controller.onDecodeError();
+  const handleDecodeFailure = (err) => {
+    const errRes = controller.onDecodeError({
+      generation: decodeGeneration,
+      epoch: packet.epoch,
+      pts: packet.pts,
+      message: err && typeof err.message === "string" ? err.message : "JPEG decode failed",
     });
+    if (errRes.terminal && errRes.newlyTerminal) {
+      handleTerminalPlayoutFailure(errRes);
+    }
+  };
+  try {
+    const blob = new Blob([packet.jpegBytes], { type: "image/jpeg" });
+    createImageBitmap(blob).then(
+      (bitmap) => {
+        const decodeMs = Math.max(0, performance.now() - decodeStart);
+        controller.onFrameDecoded({
+          generation: decodeGeneration,
+          epoch: packet.epoch,
+          pts: packet.pts,
+          listening: packet.listening,
+          validSamples: packet.validSamples,
+          bitmap,
+          decodeMs,
+        });
+      },
+      handleDecodeFailure,
+    );
+  } catch (err) {
+    handleDecodeFailure(err);
+  }
 }
 
 function startRenderLoop() {
@@ -380,15 +419,6 @@ async function teardownCall({ nextPhase = "idle", notifyServer = true } = {}) {
     appState.workletNode = null;
   }
 
-  if (appState.audioCtx) {
-    try {
-      await appState.audioCtx.close();
-    } catch {
-      // ignore close errors
-    }
-    appState.audioCtx = null;
-  }
-
   if (appState.ws) {
     const ws = appState.ws;
     appState.ws = null;
@@ -403,6 +433,16 @@ async function teardownCall({ nextPhase = "idle", notifyServer = true } = {}) {
   }
 
   controller.resetAll();
+
+  if (appState.audioCtx) {
+    try {
+      await appState.audioCtx.close();
+    } catch {
+      // ignore close errors
+    }
+    appState.audioCtx = null;
+  }
+
   appState.serverMetrics = null;
   appState.sampleRateWarned = false;
   clearCanvas();

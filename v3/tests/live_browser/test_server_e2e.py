@@ -479,3 +479,80 @@ def test_malformed_tick_and_end_during_start_abort() -> None:
             await server.stop()
 
     asyncio.run(_run())
+
+
+def test_client_playout_error_teardown_and_recovery_without_fake_acks(tmp_path: Path) -> None:
+    async def _run() -> None:
+        trace_path = tmp_path / "playout_error_trace.jsonl"
+        sessions = [FakeSession(tick_interval_s=0.001), FakeSession(tick_interval_s=0.001)]
+        idx = {"n": 0}
+
+        def factory() -> FakeSession:
+            s = sessions[idx["n"]]
+            idx["n"] += 1
+            return s
+
+        server = LiveBrowserServer(
+            LiveBrowserConfig(
+                host="127.0.0.1",
+                port=0,
+                max_unacked_ticks=6,
+                trace_out=trace_path,
+            ),
+            session_factory=factory,
+        )
+        await server.start()
+        try:
+            ws_url = f"ws://127.0.0.1:{server.bound_port}/ws"
+            origin = f"http://127.0.0.1:{server.bound_port}"
+            async with aiohttp.ClientSession() as client:
+                async with client.ws_connect(ws_url, headers={"Origin": origin}) as ws:
+                    await _recv_until(ws, lambda it: it[0] == "json" and it[1].get("type") == "ready")
+                    await ws.send_json({"type": "start"})
+                    await _recv_until(ws, lambda it: it[0] == "json" and it[1].get("type") == "started")
+
+                    # Fill the full 6-tick unacked window without sending any fake presentation acks.
+                    received = []
+                    for _ in range(6):
+                        (_, pkt), _ = await _recv_until(ws, lambda it: it[0] == "bin")
+                        received.append(pkt)
+                    assert len(received) == 6
+
+                    # Client reports terminal decode failure and ends the stalled session.
+                    await ws.send_json(
+                        {
+                            "type": "client_event",
+                            "event": "playout_error",
+                            "epoch": 0,
+                            "pts": received[-1].pts,
+                            "queued_audio_ms": 0.0,
+                            "played_sample": 9600,
+                        }
+                    )
+                    await ws.send_json({"type": "end"})
+                    await _recv_until(ws, lambda it: it[0] == "json" and it[1].get("type") == "ended")
+
+                # First session was cleanly closed with zero fake acks.
+                assert sessions[0].closed is True
+                assert sessions[0].acks == []
+
+                # Reconnect (Retry) starts a fresh healthy session cleanly.
+                await asyncio.sleep(0.05)
+                async with client.ws_connect(ws_url, headers={"Origin": origin}) as ws2:
+                    await _recv_until(ws2, lambda it: it[0] == "json" and it[1].get("type") == "ready")
+                    await ws2.send_json({"type": "start"})
+                    await _recv_until(ws2, lambda it: it[0] == "json" and it[1].get("type") == "started")
+                    (_, pkt0), _ = await _recv_until(ws2, lambda it: it[0] == "bin")
+                    assert pkt0.epoch == 0 and pkt0.pts == 0
+                    await ws2.send_json({"type": "ack", "epoch": 0, "pts": 0})
+                    await ws2.send_json({"type": "end"})
+                    await _recv_until(ws2, lambda it: it[0] == "json" and it[1].get("type") == "ended")
+        finally:
+            await server.stop()
+
+        rows = read_jsonl(trace_path)
+        assert any(r.get("event") == "client.playout_error" and r.get("outcome") == "error" for r in rows)
+        result = validate_trace_events(rows)
+        assert result.ok, f"Trace failed R0 validation: {result.issues}"
+
+    asyncio.run(_run())

@@ -168,6 +168,12 @@ export class PlayoutController {
   constructor(options = {}) {
     this.maxVideoQueueFrames = options.maxVideoQueueFrames ?? DEFAULT_MAX_VIDEO_QUEUE_FRAMES;
     this.staleVideoMs = options.staleVideoMs ?? DEFAULT_STALE_VIDEO_MS;
+    this.maxDecodeFailures =
+      typeof options.maxDecodeFailures === "number" &&
+      Number.isInteger(options.maxDecodeFailures) &&
+      options.maxDecodeFailures >= 1
+        ? options.maxDecodeFailures
+        : null;
     this.disposeBitmap =
       typeof options.disposeBitmap === "function"
         ? options.disposeBitmap
@@ -209,10 +215,15 @@ export class PlayoutController {
     this.decodedFrames = 0;
     this.presentedFrames = 0;
     this.videoFramesDroppedLate = 0;
+    this.videoFramesDroppedDuplicate = 0;
     this.videoQueueOverflowDrops = 0;
     this.stalePacketsDropped = 0;
     this.abortedInFlightDecodes = 0;
     this.decodeErrors = 0;
+    this.terminalDecodeFailures = 0;
+    this.terminalDecodeFailure = null;
+    this._maxDecodedPtsInEpoch = -1;
+    this._failedUnackedPts = new Set();
     this.distinctFrameCount = 0;
     this.identicalAdjacentFrames = 0;
     this._lastFrameHash = null;
@@ -260,13 +271,32 @@ export class PlayoutController {
   onSessionStarted({ sessionId, epoch = 0, maxUnackedTicks = 6 }) {
     this.resetAll();
     this.sessionId = sessionId;
-    this.maxUnackedTicks = maxUnackedTicks;
+    this.maxUnackedTicks =
+      typeof maxUnackedTicks === "number" && Number.isInteger(maxUnackedTicks) && maxUnackedTicks >= 1
+        ? maxUnackedTicks
+        : 6;
     this.activeEpoch = epoch;
     this.fencedUpToEpoch = -1;
     this.awaitingServerEpoch = false;
     return {
       setEpochMessage: { type: "set_epoch", epoch },
     };
+  }
+
+  _decodeFailureThreshold() {
+    const windowLimit = Math.max(1, this.maxUnackedTicks);
+    if (this.maxDecodeFailures !== null) {
+      return Math.min(this.maxDecodeFailures, windowLimit);
+    }
+    return windowLimit;
+  }
+
+  _clearSupersededDecodeFailures(upToPts) {
+    for (const key of this._failedUnackedPts) {
+      if (typeof key !== "number" || key <= upToPts) {
+        this._failedUnackedPts.delete(key);
+      }
+    }
   }
 
   /**
@@ -283,6 +313,9 @@ export class PlayoutController {
     this.awaitingServerEpoch = true;
     this.decodeGeneration += 1;
     this._clearVideoQueue();
+    this._maxDecodedPtsInEpoch = -1;
+    this._failedUnackedPts.clear();
+    this.terminalDecodeFailure = null;
 
     this.audio.hasPlayedAnySample = false;
     this.audio.lastPlayedTickPts = null;
@@ -363,6 +396,9 @@ export class PlayoutController {
     this.awaitingServerEpoch = false;
     this.lastAcked = { epoch: -1, pts: -1 };
     this.driftAnchor = null;
+    this._maxDecodedPtsInEpoch = -1;
+    this._failedUnackedPts.clear();
+    this.terminalDecodeFailure = null;
 
     this.audio.epoch = epoch;
     this.audio.playedSample = 0;
@@ -395,6 +431,7 @@ export class PlayoutController {
     if (
       this.awaitingServerEpoch ||
       this.activeEpoch === null ||
+      this.terminalDecodeFailure !== null ||
       packet.epoch !== this.activeEpoch ||
       packet.epoch <= this.fencedUpToEpoch
     ) {
@@ -433,25 +470,46 @@ export class PlayoutController {
       generation !== this.decodeGeneration ||
       this.awaitingServerEpoch ||
       this.activeEpoch === null ||
+      this.terminalDecodeFailure !== null ||
       epoch !== this.activeEpoch ||
       epoch <= this.fencedUpToEpoch
     ) {
       this.abortedInFlightDecodes += 1;
       this.disposeBitmap(bitmap);
-      return { accepted: false };
+      return { accepted: false, reason: "stale_epoch_or_generation" };
     }
 
     this.decodedFrames += 1;
     this.decodeStats.push(decodeMs);
 
-    const entry = { epoch, pts, listening, validSamples, bitmap, decodeMs };
+    if (
+      this.lastPresented !== null &&
+      this.lastPresented.epoch === this.activeEpoch &&
+      pts <= this.lastPresented.pts
+    ) {
+      this.disposeBitmap(bitmap);
+      if (pts === this.lastPresented.pts) {
+        this.videoFramesDroppedDuplicate += 1;
+        return { accepted: false, reason: "duplicate_presented_pts" };
+      }
+      this.videoFramesDroppedLate += 1;
+      return { accepted: false, reason: "late_pts" };
+    }
+
+    const entry = {
+      epoch,
+      pts,
+      listening: Boolean(listening),
+      validSamples: Number.isInteger(validSamples) ? validSamples : 0,
+      bitmap,
+      decodeMs,
+    };
     let inserted = false;
     for (let i = 0; i < this.frameQueue.length; i += 1) {
       if (this.frameQueue[i].pts === pts) {
-        this.disposeBitmap(this.frameQueue[i].bitmap);
-        this.frameQueue[i] = entry;
-        inserted = true;
-        break;
+        this.disposeBitmap(bitmap);
+        this.videoFramesDroppedDuplicate += 1;
+        return { accepted: false, reason: "duplicate_queued_pts" };
       }
       if (this.frameQueue[i].pts > pts) {
         this.frameQueue.splice(i, 0, entry);
@@ -469,17 +527,158 @@ export class PlayoutController {
       this.videoQueueOverflowDrops += 1;
     }
 
+    if (pts > this._maxDecodedPtsInEpoch) {
+      this._maxDecodedPtsInEpoch = pts;
+    }
+    this._clearSupersededDecodeFailures(pts);
+
     return { accepted: true };
   }
 
-  onDecodeError() {
+  onDecodeError(info = null) {
+    const hasFenceContext =
+      info !== null &&
+      typeof info === "object" &&
+      (info.generation !== undefined || info.epoch !== undefined);
+
+    if (hasFenceContext) {
+      const { generation, epoch } = info;
+      if (
+        generation !== this.decodeGeneration ||
+        this.awaitingServerEpoch ||
+        this.activeEpoch === null ||
+        this.terminalDecodeFailure !== null ||
+        epoch !== this.activeEpoch ||
+        epoch <= this.fencedUpToEpoch
+      ) {
+        this.abortedInFlightDecodes += 1;
+        return {
+          accepted: false,
+          stale: true,
+          terminal: false,
+          newlyTerminal: false,
+          failedUnackedCount: this._failedUnackedPts.size,
+          threshold: this._decodeFailureThreshold(),
+          error: null,
+          clientEvent: null,
+        };
+      }
+    }
+
     this.decodeErrors += 1;
+
+    if (this.activeEpoch === null || this.awaitingServerEpoch) {
+      return {
+        accepted: true,
+        stale: false,
+        terminal: false,
+        newlyTerminal: false,
+        failedUnackedCount: this._failedUnackedPts.size,
+        threshold: this._decodeFailureThreshold(),
+        error: null,
+        clientEvent: null,
+      };
+    }
+
+    if (this.terminalDecodeFailure !== null) {
+      return {
+        accepted: true,
+        stale: false,
+        terminal: true,
+        newlyTerminal: false,
+        failedUnackedCount: this._failedUnackedPts.size,
+        threshold: this._decodeFailureThreshold(),
+        error: this.terminalDecodeFailure,
+        clientEvent: null,
+      };
+    }
+
+    const rawPts = info && typeof info === "object" ? info.pts : undefined;
+    const hasValidPts = typeof rawPts === "number" && Number.isInteger(rawPts) && rawPts >= 0;
+    const rawMsg =
+      info && typeof info === "object" && typeof info.message === "string" && info.message.trim()
+        ? info.message.trim()
+        : "JPEG decode failed";
+
+    if (hasValidPts) {
+      const presentedFrontier =
+        this.lastPresented && this.lastPresented.epoch === this.activeEpoch
+          ? this.lastPresented.pts
+          : -1;
+      const decodedFrontier = Math.max(this._maxDecodedPtsInEpoch, presentedFrontier);
+      if (rawPts > decodedFrontier) {
+        this._failedUnackedPts.add(rawPts);
+      }
+    } else {
+      this._failedUnackedPts.add(Symbol("decode_error"));
+    }
+
+    const failedCount = this._failedUnackedPts.size;
+    const threshold = this._decodeFailureThreshold();
+
+    if (failedCount >= threshold) {
+      const failedEpoch = this.activeEpoch;
+      const error = {
+        code: "video_decode_stalled",
+        epoch: failedEpoch,
+        pts: hasValidPts ? rawPts : null,
+        failedCount,
+        maxUnackedTicks: this.maxUnackedTicks,
+        threshold,
+        cause: rawMsg,
+        message:
+          `Video decode failed for ${failedCount} unacknowledged frames in epoch ${failedEpoch} ` +
+          `(${rawMsg}). Call stopped to avoid stalling; press Retry to reconnect.`,
+      };
+      this.terminalDecodeFailure = error;
+      this.terminalDecodeFailures += 1;
+      if (failedEpoch > this.fencedUpToEpoch) {
+        this.fencedUpToEpoch = failedEpoch;
+      }
+      this.decodeGeneration += 1;
+      this._clearVideoQueue();
+
+      const queuedAudioMs = Number(((this.audio.queuedSamples / SAMPLE_RATE_HZ) * 1000).toFixed(3));
+      const clientEvent = {
+        type: "client_event",
+        event: "playout_error",
+        epoch: failedEpoch,
+        queued_audio_ms: Number.isFinite(queuedAudioMs) ? queuedAudioMs : 0,
+        played_sample: Number.isFinite(this.audio.playedSample) ? this.audio.playedSample : 0,
+      };
+      if (hasValidPts) {
+        clientEvent.pts = rawPts;
+      }
+
+      return {
+        accepted: true,
+        stale: false,
+        terminal: true,
+        newlyTerminal: true,
+        failedUnackedCount: failedCount,
+        threshold,
+        error,
+        clientEvent,
+      };
+    }
+
+    return {
+      accepted: true,
+      stale: false,
+      terminal: false,
+      newlyTerminal: false,
+      failedUnackedCount: failedCount,
+      threshold,
+      error: null,
+      clientEvent: null,
+    };
   }
 
   onWorkletStatus(msg, nowMonoMs, outputLatencySec = null) {
     if (
       this.awaitingServerEpoch ||
       this.activeEpoch === null ||
+      this.terminalDecodeFailure !== null ||
       msg.epoch !== this.activeEpoch ||
       msg.epoch <= this.fencedUpToEpoch
     ) {
@@ -494,12 +693,23 @@ export class PlayoutController {
         ? outputLatencySec * 1000
         : null;
 
+    const playedSample =
+      typeof msg.playedSample === "number" && Number.isFinite(msg.playedSample)
+        ? msg.playedSample
+        : 0;
+    const queuedSamples =
+      typeof msg.queuedSamples === "number" && Number.isFinite(msg.queuedSamples)
+        ? msg.queuedSamples
+        : 0;
+    const underruns =
+      typeof msg.underruns === "number" && Number.isFinite(msg.underruns) ? msg.underruns : 0;
+
     this.audio.epoch = msg.epoch;
-    this.audio.playedSample = msg.playedSample;
+    this.audio.playedSample = playedSample;
     this.audio.hasPlayedAnySample = Boolean(msg.hasPlayedAnySample);
-    this.audio.lastPlayedTickPts = msg.lastPlayedTickPts;
-    this.audio.queuedSamples = msg.queuedSamples;
-    this.audio.underruns = msg.underruns;
+    this.audio.lastPlayedTickPts = msg.lastPlayedTickPts ?? null;
+    this.audio.queuedSamples = queuedSamples;
+    this.audio.underruns = underruns;
     this.audio.underrunSamples = msg.underrunSamples ?? 0;
     this.audio.staleChunksRejected = msg.staleChunksRejected ?? 0;
     this.audio.discontinuities = msg.discontinuities ?? 0;
@@ -514,17 +724,17 @@ export class PlayoutController {
     if (
       this.driftAnchor === null ||
       this.driftAnchor.epoch !== msg.epoch ||
-      this.driftAnchor.underruns !== msg.underruns
+      this.driftAnchor.underruns !== underruns
     ) {
       this.driftAnchor = {
         epoch: msg.epoch,
-        sample: msg.playedSample,
+        sample: playedSample,
         monoMs: nowMonoMs,
-        underruns: msg.underruns,
+        underruns,
       };
       return;
     }
-    const deltaSamples = msg.playedSample - this.driftAnchor.sample;
+    const deltaSamples = playedSample - this.driftAnchor.sample;
     const deltaWallSec = (nowMonoMs - this.driftAnchor.monoMs) / 1000;
     if (deltaSamples >= SAMPLE_RATE_HZ && deltaWallSec >= 1.0) {
       const audioElapsedSec = deltaSamples / SAMPLE_RATE_HZ;
@@ -534,6 +744,8 @@ export class PlayoutController {
 
   onWorkletFirstSpeech(msg, nowMonoMs) {
     if (
+      this.terminalDecodeFailure === null &&
+      msg.epoch > this.fencedUpToEpoch &&
       this.pendingSpeak &&
       this.pendingSpeak.targetEpoch === msg.epoch &&
       this.pendingSpeak.firstSpeechAudioMs === null
@@ -572,11 +784,27 @@ export class PlayoutController {
     if (
       this.awaitingServerEpoch ||
       this.activeEpoch === null ||
+      this.terminalDecodeFailure !== null ||
       !this.audio.hasPlayedAnySample ||
       this.audio.epoch !== this.activeEpoch ||
       this.frameQueue.length === 0
     ) {
       return null;
+    }
+
+    if (this.lastPresented && this.lastPresented.epoch === this.activeEpoch) {
+      while (this.frameQueue.length > 0 && this.frameQueue[0].pts <= this.lastPresented.pts) {
+        const stale = this.frameQueue.shift();
+        this.disposeBitmap(stale.bitmap);
+        if (stale.pts === this.lastPresented.pts) {
+          this.videoFramesDroppedDuplicate += 1;
+        } else {
+          this.videoFramesDroppedLate += 1;
+        }
+      }
+      if (this.frameQueue.length === 0) {
+        return null;
+      }
     }
 
     const targetSample = this._estimateTargetAudioSample(nowMonoMs);
@@ -674,8 +902,10 @@ export class PlayoutController {
           played_sample: this.audio.playedSample,
           underruns: this.audio.underruns,
           av_skew_ms: Number(skewMs.toFixed(3)),
-          decode_ms: Number(chosen.decodeMs.toFixed(3)),
         };
+        if (typeof chosen.decodeMs === "number" && Number.isFinite(chosen.decodeMs)) {
+          ackMessage.decode_ms = Number(chosen.decodeMs.toFixed(3));
+        }
         if (this.clockDriftPpm !== null) {
           ackMessage.clock_drift_ppm = Number(this.clockDriftPpm.toFixed(2));
         }
@@ -691,7 +921,11 @@ export class PlayoutController {
   }
 
   isVideoStale(nowMonoMs) {
-    if (this.activeEpoch === null || this.awaitingServerEpoch) {
+    if (
+      this.activeEpoch === null ||
+      this.awaitingServerEpoch ||
+      this.terminalDecodeFailure !== null
+    ) {
       return false;
     }
     if (!this.lastPresented || this.lastPresented.epoch !== this.activeEpoch) {
@@ -729,9 +963,14 @@ export class PlayoutController {
       distinctFrameCount: this.distinctFrameCount,
       identicalAdjacentFrames: this.identicalAdjacentFrames,
       videoFramesDroppedLate: this.videoFramesDroppedLate,
+      videoFramesDroppedDuplicate: this.videoFramesDroppedDuplicate,
+      videoQueueOverflowDrops: this.videoQueueOverflowDrops,
       stalePacketsDropped: this.stalePacketsDropped,
       abortedInFlightDecodes: this.abortedInFlightDecodes,
       decodeErrors: this.decodeErrors,
+      failedUnackedDecodes: this._failedUnackedPts.size,
+      terminalDecodeFailure: this.terminalDecodeFailure,
+      terminalDecodeFailures: this.terminalDecodeFailures,
       decodeLastMs: this.decodeStats.last,
       decodeP95Ms: this.decodeStats.percentile(95),
       avSkewLastMs: this.lastSignedSkewMs,
