@@ -1,0 +1,93 @@
+"""Experimental offline same-take binocular donor eyelid recovery for V3 native 25 Hz ocular traces."""
+
+from .compositor import (
+    EyeCompositeMetrics,
+    RenderedStallFrame,
+    StallCompositeResult,
+    composite_stall_span,
+)
+from .contracts import (
+    AlignmentError,
+    AssetVerificationError,
+    DEFAULT_LANDMARKER_PATH,
+    EXPECTED_LANDMARKER_SHA256,
+    LidRecoveryError,
+    OcularFrameRecord,
+    PACKAGE_REVISION,
+    RecoveryConfig,
+    SCHEMA_VERSION,
+    StallSpanSpec,
+    StallTargetFrame,
+    TraceSchemaError,
+)
+from .geometry import (
+    BinocularAnchorFit,
+    EyePeriocularMasks,
+    FrameGeometry,
+    build_eye_periocular_masks,
+    extract_frame_geometry,
+    fit_donor_to_target_geometry,
+)
+from .pipeline import PIPELINE_LIMITATIONS, inspect_run, run_lid_recovery
+from .planner import (
+    DonorCandidate,
+    PairMatchAssessment,
+    PlannedStallFrame,
+    StallPlan,
+    build_donor_pool,
+    plan_all_stalls,
+    plan_stall_trajectory,
+)
+from .trace import (
+    LoadedOcularTrace,
+    detect_stall_spans,
+    load_ocular_trace,
+    longest_near_closed_run_ms,
+    validate_run_json_alignment,
+    validate_video_trace_alignment,
+)
+from .tracking import FaceTracker, MediaPipeFaceTracker, RawFaceDetection
+
+__all__ = [
+    "AlignmentError",
+    "AssetVerificationError",
+    "BinocularAnchorFit",
+    "DEFAULT_LANDMARKER_PATH",
+    "DonorCandidate",
+    "EXPECTED_LANDMARKER_SHA256",
+    "EyeCompositeMetrics",
+    "EyePeriocularMasks",
+    "FaceTracker",
+    "FrameGeometry",
+    "LidRecoveryError",
+    "LoadedOcularTrace",
+    "MediaPipeFaceTracker",
+    "OcularFrameRecord",
+    "PACKAGE_REVISION",
+    "PIPELINE_LIMITATIONS",
+    "PairMatchAssessment",
+    "PlannedStallFrame",
+    "RawFaceDetection",
+    "RecoveryConfig",
+    "RenderedStallFrame",
+    "SCHEMA_VERSION",
+    "StallCompositeResult",
+    "StallPlan",
+    "StallSpanSpec",
+    "StallTargetFrame",
+    "TraceSchemaError",
+    "build_donor_pool",
+    "build_eye_periocular_masks",
+    "composite_stall_span",
+    "detect_stall_spans",
+    "extract_frame_geometry",
+    "fit_donor_to_target_geometry",
+    "inspect_run",
+    "load_ocular_trace",
+    "longest_near_closed_run_ms",
+    "plan_all_stalls",
+    "plan_stall_trajectory",
+    "run_lid_recovery",
+    "validate_run_json_alignment",
+    "validate_video_trace_alignment",
+]

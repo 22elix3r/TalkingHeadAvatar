@@ -31,6 +31,27 @@ python3 -m v3.eye_surface correct --input "$t/take.mp4" --output "$o/corrected.m
 
 External gaze changed 55 frames versus 23 with selective repair alone. No changes outside masks before encoding. Audio hashes matched. Both sharpen 252–253 and leave 254 alone. The extra changes have no demonstrated visual advantage. Keep selective alone as the comparison. Offline focused tests including eye_bridge passed 127 cases. No live or visual gate claimed.
 
+### B77 offline eyelid reconstruction trial
+
+The [lid recovery CLI](lid_recovery/README.md) refused both B77 spans for skin-ring color mismatch at defaults and again with only p95 raised to 48. This diagnostic run relaxed both limits without changing defaults.
+
+```sh
+python3 - <<'PY'
+from pathlib import Path
+from v3.lid_recovery.pipeline import run_lid_recovery
+from v3.lid_recovery.contracts import RecoveryConfig
+t=Path("v3/artifacts/flashhead/b_77_512")
+o=Path("v3/artifacts/lid_recovery/b_77_512_p80")
+run_lid_recovery(t/'take.mp4',Path('v3/artifacts/ocular/b_77_512_recovered/ocular_25hz.jsonl'),output_video=o/'corrected.mp4',output_dir=o,run_json_path=t/'run.json',config=RecoveryConfig(max_seam_ring_p95_u8=80.0,max_seam_ring_mae_u8=22.0),auto_dump_stalls=True)
+PY
+d=v3/artifacts/lid_recovery/b_77_512_p80
+mkdir -p "$d/selective"
+python3 -m v3.eye_surface correct --input "$d/corrected.mp4" --output "$d/selective/corrected.mp4" --out-dir "$d/selective" --mode selective --dump-frames 250-255
+python3 -m v3.ocular.cli --video "$d/selective/corrected.mp4" --out-dir "$d/selective/recheck" --fps 25
+```
+
+The trial reconstructed 17 core and two settling frames. Selective iris repair then touched 34 frames. Both encoded outputs measured 200 ms longest near-closure using the same detector on fresh decodes, down from 680 ms. Audio stream SHA-256 matched the source. Brief lid dips remain around frames 77 and 265 as the original lids return. Next match the end of each donor sequence to observed reopening velocity and aperture, then re-evaluate with conservative color limits. This uses future frames and two encodes. It is an offline preview only. All 17 lid recovery tests and focused Ruff checks passed.
+
 ## Prior setup • audio-driven video
 
 The user rejected the revised FLEX-1 take. Resume with the [video comparison and exact commands](../docs/v3/VIDEO_CEILING.md) after the FlashHead Pro download. The main weights still need a complete digest check. Speech features and an isolated VAE round trip ran on the 4070 Ti SUPER. There is no generated Pro clip or full-model memory measurement yet. Keep the original B comparison and the reference-voice audition separate. The 25 Hz diagnostic path leaves the 30 Hz default intact.
