@@ -1,0 +1,76 @@
+{
+  "repo": "https://github.com/Soul-AILab/SoulX-FlashHead",
+  "revision": "8ca0f753181ec972eb6eff8455638f0878a74317",
+  "code": {
+    "audio_analysis/torch_utils.py": {
+      "size": 620,
+      "sha256": "5a523b78211a64d7efd838cc000c6251184de2a37c73614e2581faa5d09378cb"
+    },
+    "audio_analysis/wav2vec2.py": {
+      "size": 4492,
+      "sha256": "c30cb3548889e52542d63e91b0301599f3dead5de97b7b69e144aa6232fa9476"
+    },
+    "configs/inference_config.py": {
+      "size": 179,
+      "sha256": "e55d5a4b4e93d1f44d5449197d8d6a0ea9bacb4373e7a3de82d99922b9cfd3c6"
+    },
+    "src/modules/flash_head_model.py": {
+      "size": 24111,
+      "sha256": "7108450952d36cc6f0bd50e5b83edd7a69fdc173c17368f192bbb4d90946c284"
+    },
+    "src/pipeline/flash_head_pipeline.py": {
+      "size": 13323,
+      "sha256": "0432c73d0727ff47a4ff6ee752b09e6e8efcbb5879d7a3de2ba0b47845d78155"
+    },
+    "utils/utils.py": {
+      "size": 8704,
+      "sha256": "1b385b6c71eef4ded0875cf90a1552f639ac42182bb71de7ee32592257e8e094"
+    },
+    "wan/modules/__init__.py": {
+      "size": 53,
+      "sha256": "1c9b542fe510771db26071f5d9d78a97e5f4e9c46a7406d52b24147c1e156298"
+    },
+    "wan/modules/vae.py": {
+      "size": 60276,
+      "sha256": "a2d3957ccbedd6b289af0b519d5effc49eb24b77f66a14fabf6e7b0aac96277b"
+    }
+  },
+  "models": {
+    "pro": {
+      "repo": "Soul-AILab/SoulX-FlashHead-1_3B",
+      "revision": "74d81686a7bd750b276ec1ade295bc4077c5868a",
+      "files": {
+        "Model_Pro/config.json": {
+          "size": 353,
+          "sha256": "94b480d3af70e73989371ed0c106656c2c887201286b1210e835cd09e71e32b1"
+        },
+        "Model_Pro/diffusion_pytorch_model.safetensors": {
+          "size": 6030864656,
+          "sha256": "e47e61b9023ea1aac60c0c0fff077289bc6cca443c71907e5a76a411480af250"
+        },
+        "VAE_Wan/Wan2.1_VAE.pth": {
+          "size": 507609880,
+          "sha256": "38071ab59bd94681c686fa51d75a1968f64e470262043be31f7a094e442fd981"
+        }
+      }
+    },
+    "wav": {
+      "repo": "facebook/wav2vec2-base-960h",
+      "revision": "22aad52d435eb6dbaf354bdad9b0da84ce7d6156",
+      "files": {
+        "config.json": {
+          "size": 1596,
+          "sha256": "d3ec255c063d9f95057b553b19c20135b259875834a4fe9deb218a6be25b4cf3"
+        },
+        "model.safetensors": {
+          "size": 377607901,
+          "sha256": "8aa76ab2243c81747a1f832954586bc566090c83a0ac167df6f31f0fa917d74a"
+        },
+        "preprocessor_config.json": {
+          "size": 159,
+          "sha256": "b225d617c025463b9e157e06afea8b90dc7078fc70b013c533328423e0486b4a"
+        }
+      }
+    }
+  }
+}

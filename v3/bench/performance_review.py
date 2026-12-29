@@ -98,7 +98,7 @@ def decode_audio(path):
     return np.frombuffer(pcm, np.float32)
 
 
-def measure(path, model):
+def measure(path, model, *, square=False):
     import mediapipe as mp
 
     video = cv2.VideoCapture(str(path))
@@ -108,6 +108,11 @@ def measure(path, model):
             ok, frame = video.read()
             if not ok:
                 break
+            if square:
+                if frame.shape[0] != frame.shape[1]:
+                    raise ValueError("Expected a square input")
+                frame = cv2.resize(frame, (480, 480), interpolation=cv2.INTER_AREA)
+                frame = cv2.copyMakeBorder(frame, 0, 0, 24, 24, cv2.BORDER_REPLICATE)
             if frame.shape[:2] == (720, 1280):
                 frame = cv2.resize(
                     frame[:, 244:1036], (528, 480), interpolation=cv2.INTER_AREA
@@ -160,7 +165,11 @@ def measure(path, model):
         span_p95_minus_p05=dict(zip(fields, hi - lo, strict=True)),
         gap_p95=hi[6],
     )
-    if len(rows) == 368:
+    if square and len(rows) == 307:
+        # B contacts at the nearest 25 Hz frame center to each original 30 Hz center.
+        indices = np.array([26, 76, 96, 123, 184, 279, 295, 309])
+        report["contact_gaps"] = data[((2 * indices + 1) * 25) // 60, 6].tolist()
+    if len(rows) == 368 and not square:
         report["contact_gaps"] = data[[26, 76, 96, 123, 184, 279, 295, 309], 6].tolist()
     return report
 

@@ -2,7 +2,13 @@
 
 **Next milestone — prove the shot with one approved fictional adult.** The current checkout has standalone experiments and an initial two-process GPU benchmark. It has no live audio-to-face driver, microphone conversation, streaming browser delivery or verified interruption at the speakers. The [V3 plan](../V3_ONE_AVATAR_PLAN.md) and [trial protocol](../docs/v3/TRIALS.md) define the exit criteria.
 
-## Current R1 result • FLEX-1 in the full shot
+## Current R1 trial • audio-driven video
+
+The user rejected the revised FLEX-1 take. Resume with the [video comparison and exact commands](../docs/v3/VIDEO_CEILING.md) after the FlashHead Pro download. The main weights still need a complete digest check. Speech features and an isolated VAE round trip ran on the 4070 Ti SUPER. There is no generated Pro clip or full-model memory measurement yet. Keep the original B comparison and the reference-voice audition separate. The 25 Hz diagnostic path leaves the 30 Hz default intact.
+
+Validation from the root used `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python3 -m pytest v3/tests/flashhead v3/tests/r0 -ra` with 62 passes and `ruff check v3 --exclude .local`.
+
+## Previous R1 result • FLEX-1 in the full shot
 
 Watch `v3/artifacts/gaussian/call_probe/compare.mp4` and `detail/take.mp4` under the same directory. The [call probe](../docs/v3/FLEX1_CALL.md) reproduced the old direction in 720p and tested fitted brow control, lids, gaze, upper-body placement, neck anchoring and per-Gaussian texture correction. Stronger brow and head movement survived with near-closed lips at eight selected contacts. Eye reflections, dental texture and unprompted performance remain open. This is a private B diagnostic using prior reference pose and placement. No new voice, live driving or training on the reference.
 

@@ -8,7 +8,7 @@ from pathlib import Path
 from .schema import TraceEvent, read_jsonl, validate_trace_events, write_jsonl
 
 
-def _portrait(row: dict) -> dict:
+def _portrait(row: dict, cadence: int) -> dict:
     event = row["event"]
     data = {
         "trace_kind": row["synthetic_or_measured"],
@@ -24,7 +24,7 @@ def _portrait(row: dict) -> dict:
     if event != "frame_composed":
         raise ValueError(f"Unknown portrait event {event!r}")
     first, end = row["source_sample_start"], row["source_sample_end"]
-    if first != row["media_pts"] or first != row["frame_id"] * 1600:
+    if first != row["media_pts"] or first != row["frame_id"] * cadence:
         raise ValueError("Composed frame PTS does not match the 48 kHz frame index")
     return dict(
         data,
@@ -89,8 +89,11 @@ def _speech(row: dict, header: dict) -> dict:
     return data
 
 
-def export_events(trace: Path) -> Path:
+def export_events(trace: Path, *, video_fps: int = 30) -> Path:
     """Keep raw diagnostics intact. Validate before publishing the sibling file."""
+    if type(video_fps) is not int or video_fps not in (25, 30):
+        raise ValueError("Use the native 25 or 30 Hz video cadence")
+    cadence = 48000 // video_fps
     rows = read_jsonl(trace)
     header = (
         rows.pop(0) if rows and rows[0].get("record_type") == "run_header" else None
@@ -99,7 +102,7 @@ def export_events(trace: Path) -> Path:
         raise ValueError("No probe events")
     events = []
     for row in rows:
-        fields = _speech(row, header) if header else _portrait(row)
+        fields = _speech(row, header) if header else _portrait(row, cadence)
         fields.setdefault("epoch", row["epoch"])
         events.append(
             TraceEvent(
@@ -113,7 +116,7 @@ def export_events(trace: Path) -> Path:
                 **fields,
             )
         )
-    result = validate_trace_events(events)
+    result = validate_trace_events(events, video_cadence_samples=cadence)
     if not result.ok:
         raise ValueError(f"Invalid probe trace: {result.issues[:3]}")
     output = trace.with_name("events.jsonl")
@@ -126,4 +129,6 @@ def export_events(trace: Path) -> Path:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", type=Path)
-    print(export_events(parser.parse_args().trace))
+    parser.add_argument("--video-fps", type=int, choices=[25, 30], default=30)
+    args = parser.parse_args()
+    print(export_events(args.trace, video_fps=args.video_fps))
