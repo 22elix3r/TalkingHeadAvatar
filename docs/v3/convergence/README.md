@@ -1,5 +1,9 @@
 # Can one local character reach Nora's quality?
 
+**[Read the reviewed decision and replications first](DECISION.md)** · [Nuplex evidence](NUPLEX_EVIDENCE.md) · [Duplex behavior](DUPLEX.md) · [Local feasibility](FEASIBILITY.md)
+
+The following text is the original investigation brief. The [appearance](APPEARANCE.md), [data](PERFORMANCE_DATA.md) and [audit](CONVERGENCE_AUDIT.md) notebooks preserve separate competing proposals. Their projected costs, proposed thresholds and claims of novelty have no approval status. Where they conflict, use the reviewed decision and [trial protocol](../TRIALS.md).
+
 Research only. Baseline f305cd8. Keep implementation paused until the evidence supports a design. Our current portrait is provisional. The next character references are pending. Separate shortcomings of a still, what can be recovered from it, and what emerges in motion. Give conclusions conditional on available inputs. Do not assume a performer or a capture pipeline.
 
 ## Evidence to read first
