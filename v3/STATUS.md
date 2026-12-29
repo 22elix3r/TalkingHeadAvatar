@@ -1,6 +1,14 @@
 # V3 implementation review • 29 December 2026
 
-**Next milestone — prove the shot with one approved fictional adult.** The current checkout has standalone experiments and an initial two-process GPU benchmark. It has no live audio-to-face driver, microphone conversation, streaming browser delivery or verified interruption at the speakers. The [V3 plan](../V3_ONE_AVATAR_PLAN.md) and [trial protocol](../docs/v3/TRIALS.md) define the exit criteria.
+**Next milestone — prove the shot with one approved fictional adult.** A causal speech driver, real speech worker, portrait renderer, session coordinator and local browser client exist. Combined production misses the frame budget. Browser presentation, microphone conversation and interruption at the speakers remain unverified. The [V3 plan](../V3_ONE_AVATAR_PLAN.md) and [trial protocol](../docs/v3/TRIALS.md) define the exit criteria.
+
+## First combined live producer test • below target
+
+System Python on RTX 4070 Ti SUPER, driver 580.178.04, offline under the GPU lock. Base d421221 plus live_motion. Explicit cuda:0, default compile, preserved R2 venv Python path via in-memory override, technical dots voice, seed 42. Used actual Session, Voice, Motion and Renderer with immediate local consumer acknowledgments. One run. Start 31.60 s. Pulled 30 listening ticks, interrupted after 40 speech packets, listened 18 ticks, spoke again until EOF plus 20 ticks. All 205 JPEG packets distinct with contiguous epoch-local PTS. The first valid speech packets arrived at 367 and 338 ms after speak. This includes no browser or audible onset measurement.
+
+Listening ran at 30.12 and 30.04 fps. Speech-only delivery rates from first through last valid packet were 17.10 and 22.28 fps. All-tick p95 motion 1.17 ms, render including JPEG 68.47 ms, measured tick service 69.52 ms against 25 ms. Peak whole-device memory sampled at 100 ms was 8241 MiB. Cancellation purged 30720 queued speech samples, discarded a stale frame and dropped a stale chunk. Zero producer PCM underruns does not establish continuous speaker output. Rendering during speech is the priority for profiling. The actuator uses causal acoustic heuristics and autonomous gaze. Sampled frames show modest articulation and limited upper-face variation.
+
+Local evidence under `v3/artifacts/live_motion/paired01`. The 30 fps preview mux uses nominal sample timing and hides wall-clock stalls. `python3 -m v3.eval.replay validate v3/artifacts/live_motion/paired01/trace.jsonl` passed 420 measured events. `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python3 -m pytest v3/tests/live_* -ra` passed 122 tests. Ruff passed for live_motion and its tests.
 
 ## First live components • isolated checks only
 
