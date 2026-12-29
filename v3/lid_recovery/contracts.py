@@ -14,7 +14,7 @@ import numpy as np
 from v3 import REPO_ROOT
 
 SCHEMA_VERSION: int = 1
-PACKAGE_REVISION: str = "v3-lid-recovery-donor-v1"
+PACKAGE_REVISION: str = "v3-lid-recovery-donor-v2"
 EXPECTED_OCULAR_SCHEMA_VERSION: int = 1
 EXPECTED_OCULAR_CADENCE_HZ: int = 25
 PRESENTATION_RATE_HZ: int = 48_000
@@ -175,8 +175,13 @@ class RecoveryConfig:
     min_reopen_delta: float = 0.15
     near_closed_closure_threshold: float = 0.65
     settle_post_stall_reopening: bool = True
-    max_post_stall_settle_frames: int = 2
+    adaptive_post_stall_settle: bool = True
+    max_post_stall_settle_frames: int = 5
     post_stall_settle_min_raw_closure: float = 0.15
+    settle_stable_closure_max: float = 0.06
+    settle_stable_closure_vel_max: float = 0.025
+    settle_reclose_abort_delta: float = 0.02
+    settle_plateau_lookahead_drop: float = 0.015
 
     # Tracking & target confidence gates
     min_target_tracking_confidence: float = 0.70
@@ -230,6 +235,18 @@ class RecoveryConfig:
     weight_donor_quality: float = 0.45
     weight_temporal_proximity: float = 0.0025
     weight_exit_continuity: float = 0.70
+    weight_exit_closure: float = 8.0
+    weight_exit_aperture: float = 4.5
+    weight_exit_velocity: float = 4.0
+
+    # Seam-aware donor selection & bounded alternate coherent trajectory retries
+    seam_aware_donor_selection: bool = True
+    seam_eval_top_k_per_frame: int = 128
+    seam_eval_max_per_frame: int = 256
+    weight_seam_mae: float = 1.20
+    weight_seam_p95: float = 1.20
+    max_trajectory_retries: int = 5
+    smooth_gain_per_segment: bool = True
 
     step_contiguous_cost: float = 0.0
     step_skip1_cost: float = 0.45
@@ -261,12 +278,42 @@ class RecoveryConfig:
             raise ValueError("min_reopen_delta must be in [0, 1]")
         if self.max_post_stall_settle_frames < 0:
             raise ValueError("max_post_stall_settle_frames must be >= 0")
+        if not (0.0 <= self.settle_stable_closure_max <= 1.0):
+            raise ValueError("settle_stable_closure_max must be in [0, 1]")
+        if self.settle_stable_closure_vel_max < 0.0:
+            raise ValueError("settle_stable_closure_vel_max must be >= 0")
+        if self.settle_reclose_abort_delta < 0.0:
+            raise ValueError("settle_reclose_abort_delta must be >= 0")
+        if self.settle_plateau_lookahead_drop < 0.0:
+            raise ValueError("settle_plateau_lookahead_drop must be >= 0")
         if not (0.0 <= self.min_frame_confidence <= 1.0):
             raise ValueError("min_frame_confidence must be in [0, 1]")
         if not (0.0 <= self.min_span_confidence <= 1.0):
             raise ValueError("min_span_confidence must be in [0, 1]")
         if self.max_trajectory_jumps < 0:
             raise ValueError("max_trajectory_jumps must be >= 0")
+        if self.max_trajectory_retries < 0:
+            raise ValueError("max_trajectory_retries must be >= 0")
+        if self.seam_eval_top_k_per_frame < 1 or self.seam_eval_max_per_frame < 1:
+            raise ValueError("seam_eval_top_k_per_frame and seam_eval_max_per_frame must be >= 1")
+        if self.max_seam_ring_mae_u8 <= 0.0 or self.max_seam_ring_p95_u8 <= 0.0:
+            raise ValueError("max_seam_ring_mae_u8 and max_seam_ring_p95_u8 must be > 0")
+
+    @classmethod
+    def baseline_v1(cls, **overrides: Any) -> RecoveryConfig:
+        """Reproduce the exact 8034053 v1 baseline configuration (with optional explicit overrides)."""
+        base: dict[str, Any] = {
+            "adaptive_post_stall_settle": False,
+            "max_post_stall_settle_frames": 2,
+            "weight_exit_closure": 0.0,
+            "weight_exit_aperture": 0.0,
+            "weight_exit_velocity": 0.0,
+            "seam_aware_donor_selection": False,
+            "max_trajectory_retries": 0,
+            "smooth_gain_per_segment": False,
+        }
+        base.update(overrides)
+        return cls(**base)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -448,3 +495,4 @@ class StallSpanSpec:
     frames: tuple[StallTargetFrame, ...] = field(default_factory=tuple)
     pre_blink_open_frame: int | None = None
     post_stall_open_frame: int | None = None
+    exit_return_frame: int | None = None

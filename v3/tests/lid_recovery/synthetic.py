@@ -55,6 +55,8 @@ class SyntheticClipFrame:
     corrupt_anchors: bool = False
     blur_eye_region: bool = False
     ring_occluder_rgb: tuple[int, int, int] | None = None  # simulates glasses/hair/hand on ring
+    ring_occluder_sides: tuple[str, ...] = ("image_left", "image_right")
+    raw_aperture_norm_override: float | None = None
     epoch: int = 0
     discontinuity: bool = False
 
@@ -326,7 +328,7 @@ def render_synthetic_face(
             )
 
         # Optional foreign occluder across the periocular skin ring (e.g., bright green bar)
-        if spec.ring_occluder_rgb is not None:
+        if spec.ring_occluder_rgb is not None and side in spec.ring_occluder_sides:
             oc = tuple(float(c) for c in spec.ring_occluder_rgb)
             p_bar = np.rint(lo_pts + np.array([[0.0, 5.5 * u_scale]])).astype(np.int32)
             cv2.polylines(img, [p_bar], False, oc, thickness=max(3, int(round(6.0 * u_scale))))
@@ -376,7 +378,11 @@ def build_ocular_jsonl_record(
     gy_rad = math.radians(spec.gaze_yaw_deg)
     gp_rad = math.radians(spec.gaze_pitch_deg)
     vg_rad = 0.08
-    raw_ap = max(0.016, 0.105 * (1.0 - spec.raw_closure))
+    raw_ap = (
+        float(spec.raw_aperture_norm_override)
+        if spec.raw_aperture_norm_override is not None
+        else max(0.016, 0.105 * (1.0 - spec.raw_closure))
+    )
     open_iris_conf = 0.0 if (spec.iris_occluded or spec.iris_smeared) else 0.72
     occ_iris_conf = 1.0 if spec.iris_occluded else 0.0
 

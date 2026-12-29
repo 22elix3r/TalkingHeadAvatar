@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 from pathlib import Path
 from typing import Sequence
@@ -63,9 +64,63 @@ def _add_shared_config_args(parser: argparse.ArgumentParser) -> None:
         help="Disable pinned SHA-256 verification for custom/synthetic landmarker testing.",
     )
     parser.add_argument(
+        "--baseline-v1",
+        action="store_true",
+        help=(
+            "Reproduce the 8034053 v1 baseline configuration (coarse-only donor selection, "
+            "0 retries, legacy 1-2 frame reopening settle, whole-span gain smoothing, "
+            "gaze/lighting-only exit continuity). Individual flags override this preset."
+        ),
+    )
+    parser.add_argument(
         "--no-post-stall-settle",
         action="store_true",
-        help="Disable 1-2 frame post-stall reopening tail settle (strictly stall_corrected frames only).",
+        help="Disable post-stall reopening tail settle (strictly stall_corrected frames only).",
+    )
+    parser.add_argument(
+        "--legacy-post-stall-settle",
+        action="store_true",
+        help="Use legacy fixed reopening settle instead of adaptive settling to first stable reopened frame.",
+    )
+    parser.add_argument(
+        "--max-post-stall-settle-frames",
+        type=int,
+        default=None,
+        help="Bounded cap on adaptive post-stall reopening settle frames (default: 5; baseline-v1: 2).",
+    )
+    parser.add_argument(
+        "--no-seam-aware-selection",
+        action="store_true",
+        help="Disable per-eye harmonized seam MAE/p95 scoring inside donor selection (baseline ablation).",
+    )
+    parser.add_argument(
+        "--seam-eval-max-per-frame",
+        type=int,
+        default=None,
+        help="Maximum eligible donors per target frame evaluated for harmonized per-eye seam metrics (default: 256).",
+    )
+    parser.add_argument(
+        "--max-trajectory-retries",
+        type=int,
+        default=None,
+        help="Maximum bounded alternate coherent donor trajectory retries on compositor rejection (default: 5; 0 disables).",
+    )
+    parser.add_argument(
+        "--no-per-segment-gain-smooth",
+        action="store_true",
+        help="Smooth photometric gains across the whole span rather than per contiguous donor segment.",
+    )
+    parser.add_argument(
+        "--max-seam-ring-mae",
+        type=float,
+        default=None,
+        help="Strict harmonized periocular skin-ring MAE limit in uint8 (default: 14.5; diagnostic override).",
+    )
+    parser.add_argument(
+        "--max-seam-ring-p95",
+        type=float,
+        default=None,
+        help="Strict harmonized periocular skin-ring p95 limit in uint8 (default: 32.0; diagnostic override).",
     )
     parser.add_argument(
         "--expressive-protect-threshold",
@@ -106,16 +161,37 @@ def _add_shared_config_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _config_from_args(args: argparse.Namespace) -> RecoveryConfig:
-    return RecoveryConfig(
-        settle_post_stall_reopening=not bool(args.no_post_stall_settle),
-        expressive_protect_threshold=float(args.expressive_protect_threshold),
-        min_frame_confidence=float(args.min_frame_confidence),
-        min_span_confidence=float(args.min_span_confidence),
-        max_pose_weighted_deg=float(args.max_pose_error_deg),
-        max_open_gaze_diff_deg=float(args.max_gaze_error_deg),
-        max_trajectory_jumps=int(args.max_trajectory_jumps),
-        verify_asset_hashes=not bool(args.skip_hash_check),
-    )
+    base = RecoveryConfig.baseline_v1() if bool(args.baseline_v1) else RecoveryConfig()
+    updates: dict[str, object] = {
+        "settle_post_stall_reopening": not bool(args.no_post_stall_settle),
+        "expressive_protect_threshold": float(args.expressive_protect_threshold),
+        "min_frame_confidence": float(args.min_frame_confidence),
+        "min_span_confidence": float(args.min_span_confidence),
+        "max_pose_weighted_deg": float(args.max_pose_error_deg),
+        "max_open_gaze_diff_deg": float(args.max_gaze_error_deg),
+        "max_trajectory_jumps": int(args.max_trajectory_jumps),
+        "verify_asset_hashes": not bool(args.skip_hash_check),
+    }
+    if bool(args.legacy_post_stall_settle):
+        updates["adaptive_post_stall_settle"] = False
+        updates["weight_exit_closure"] = 0.0
+        updates["weight_exit_aperture"] = 0.0
+        updates["weight_exit_velocity"] = 0.0
+    if args.max_post_stall_settle_frames is not None:
+        updates["max_post_stall_settle_frames"] = int(args.max_post_stall_settle_frames)
+    if bool(args.no_seam_aware_selection):
+        updates["seam_aware_donor_selection"] = False
+    if args.seam_eval_max_per_frame is not None:
+        updates["seam_eval_max_per_frame"] = int(args.seam_eval_max_per_frame)
+    if args.max_trajectory_retries is not None:
+        updates["max_trajectory_retries"] = int(args.max_trajectory_retries)
+    if bool(args.no_per_segment_gain_smooth):
+        updates["smooth_gain_per_segment"] = False
+    if args.max_seam_ring_mae is not None:
+        updates["max_seam_ring_mae_u8"] = float(args.max_seam_ring_mae)
+    if args.max_seam_ring_p95 is not None:
+        updates["max_seam_ring_p95_u8"] = float(args.max_seam_ring_p95)
+    return replace(base, **updates)
 
 
 def build_parser() -> argparse.ArgumentParser:

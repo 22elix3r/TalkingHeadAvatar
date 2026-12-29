@@ -52,6 +52,22 @@ python3 -m v3.ocular.cli --video "$d/selective/corrected.mp4" --out-dir "$d/sele
 
 The trial reconstructed 17 core and two settling frames. Selective iris repair then touched 34 frames. Both encoded outputs measured 200 ms longest near-closure using the same detector on fresh decodes, down from 680 ms. Audio stream SHA-256 matched the source. Brief lid dips remain around frames 77 and 265 as the original lids return. Next match the end of each donor sequence to observed reopening velocity and aperture, then re-evaluate with conservative color limits. This uses future frames and two encodes. It is an offline preview only. All 17 lid recovery tests and focused Ruff checks passed.
 
+### B77 adaptive eyelid transition follow-up
+
+Use `--baseline-v1` for the previous lid trial. The updated planner tests donor skin color before composition and extends settling through reopening. On the same B77 input, default MAE/p95 limits 14.5/32 still refused both spans. 14.5/44 repaired only the second. 16/56 and 22/80 both repaired both spans. These are diagnostic settings on one shot. Keep strict defaults.
+
+```sh
+t=v3/artifacts/flashhead/b_77_512
+d=v3/artifacts/lid_recovery/b_77_512_v2_p56
+o=$d/selective
+mkdir -p "$o"
+python3 -m v3.lid_recovery recover --input "$t/take.mp4" --ocular-trace v3/artifacts/ocular/b_77_512_recovered/ocular_25hz.jsonl --run-json "$t/run.json" --output "$d/corrected.mp4" --out-dir "$d" --max-seam-ring-mae 16 --max-seam-ring-p95 56 --dump-frames auto
+python3 -m v3.eye_surface correct --input "$d/corrected.mp4" --output "$o/corrected.mp4" --out-dir "$o" --mode selective
+python3 -m v3.ocular.cli --video "$o/corrected.mp4" --out-dir "$o/recheck" --fps 25
+```
+
+24 lid frames reconstructed, 33 iris frames touched. Fresh decode measured 240 ms longest near-closure versus 200 ms for the previous preview and 680 ms original. Audio stream SHA-256 matched. Frame strips show smoother transitions at 77 and 265, with a slower second reopening and residual iris softness at 252–253. Offline only. 128 tests passed across lid_recovery, ocular, eye_bridge and eye_surface. Ruff passed on lid recovery and its tests. Next evaluate the seam test on held-out takes before considering any change to defaults.
+
 ## Prior setup • audio-driven video
 
 The user rejected the revised FLEX-1 take. Resume with the [video comparison and exact commands](../docs/v3/VIDEO_CEILING.md) after the FlashHead Pro download. The main weights still need a complete digest check. Speech features and an isolated VAE round trip ran on the 4070 Ti SUPER. There is no generated Pro clip or full-model memory measurement yet. Keep the original B comparison and the reference-voice audition separate. The 25 Hz diagnostic path leaves the 30 Hz default intact.

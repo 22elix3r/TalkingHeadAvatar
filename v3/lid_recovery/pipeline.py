@@ -12,7 +12,11 @@ from typing import Any, Iterator, Sequence
 import cv2
 import numpy as np
 
-from .compositor import RenderedStallFrame, StallCompositeResult, composite_stall_span
+from .compositor import (
+    RenderedStallFrame,
+    StallCompositeResult,
+    plan_and_composite_stall,
+)
 from .contracts import (
     DEFAULT_LANDMARKER_PATH,
     EXPECTED_LANDMARKER_SHA256,
@@ -32,8 +36,13 @@ from .contracts import (
     to_jsonable,
     write_json,
 )
-from .geometry import FrameGeometry, extract_frame_geometry
-from .planner import StallPlan, plan_all_stalls
+from .geometry import (
+    FrameGeometry,
+    RgbPatch,
+    extract_frame_geometry,
+    extract_periocular_patch,
+)
+from .planner import StallPlan, build_donor_pool
 from .trace import (
     detect_stall_spans,
     load_ocular_trace,
@@ -528,9 +537,11 @@ def run_lid_recovery(
     }
 
     def _execute(active_tracker: FaceTracker) -> dict[str, Any]:
-        # Pass 1: Track every frame, build non-lid lighting/expression descriptors, cache stall targets
+        # Pass 1: Track every frame, build descriptors, cache stall target RGB & lightweight periocular patches
         geometries: list[FrameGeometry] = []
         stall_target_rgb: dict[int, np.ndarray] = {}
+        periocular_patches: dict[int, RgbPatch] = {}
+        need_patches = len(stall_specs) > 0
         decoded_count = 0
 
         for idx, rgb in iter_decoded_rgb_frames(in_path, in_meta):
@@ -542,6 +553,10 @@ def run_lid_recovery(
             geometries.append(geom)
             if idx in stall_target_indices:
                 stall_target_rgb[idx] = rgb
+            if need_patches and geom.trusted:
+                patch = extract_periocular_patch(rgb, geom)
+                if patch is not None:
+                    periocular_patches[idx] = patch
 
         alignment = validate_video_trace_alignment(
             trace,
@@ -553,61 +568,66 @@ def run_lid_recovery(
             run_json_path=run_json_path,
         )
 
-        # Plan smooth binocular donor trajectories for every detected stall span
-        stall_plans, donor_pool, pool_stats = plan_all_stalls(
+        # Build binocular donor pool once, then run seam-aware planning + bounded alternate retries
+        donor_pool, pool_stats = build_donor_pool(
             trace.ok_records, geometries, stall_specs, cfg
         )
 
-        # Targeted donor fetch (loads ONLY unique needed donor frames into memory)
-        needed_donors: set[int] = {
-            d_idx for p in stall_plans if p.accepted for d_idx in p.donor_ids
-        }
-        donor_rgb_map: dict[int, np.ndarray] = {}
-        if needed_donors and not plan_only:
-            for idx, rgb in iter_decoded_rgb_frames(in_path, in_meta):
-                if idx in needed_donors:
-                    donor_rgb_map[idx] = rgb
-                    if len(donor_rgb_map) == len(needed_donors):
-                        break
-
-        # Atomic span-level compositing & pre-encode invariant validation BEFORE encoding
+        stall_plans: list[StallPlan] = []
         composite_by_stall: dict[int, StallCompositeResult] = {}
         rendered_by_frame: dict[int, RenderedStallFrame] = {}
         final_stall_reports: list[dict[str, Any]] = []
         frame_plan_lookup: dict[int, tuple[StallPlan, int]] = {}
 
-        for plan in stall_plans:
-            p_dict = plan.to_dict()
-            if plan_only or not plan.accepted:
-                comp = StallCompositeResult(
-                    stall_id=plan.spec.stall_id,
-                    accepted=False if not plan.accepted else True,
-                    refusal_reasons=plan.refusal_reasons,
-                )
-            else:
-                comp = composite_stall_span(
-                    plan, stall_target_rgb, donor_rgb_map, geometries, cfg
-                )
-            composite_by_stall[plan.spec.stall_id] = comp
+        for sp in stall_specs:
+            exec_res = plan_and_composite_stall(
+                sp,
+                trace.ok_records,
+                geometries,
+                donor_pool,
+                stall_target_rgb,
+                periocular_patches,
+                cfg,
+                verify_only=plan_only,
+            )
+            plan = exec_res.plan
+            comp = exec_res.composite
+            stall_plans.append(plan)
+            composite_by_stall[sp.stall_id] = comp
 
-            if not plan_only and comp.accepted:
-                rendered_by_frame.update(comp.frames)
-                p_dict["status"] = "reconstructed"
-                p_dict["max_seam_ring_mae_u8"] = round(float(comp.max_seam_ring_mae_u8), 3)
-                for pf in plan.frames:
-                    fi = pf.target_spec.frame_index
-                    rf = comp.frames[fi]
-                    for entry in p_dict["per_frame"]:
-                        if entry["frame_index"] == fi:
-                            entry["compositing"] = {
-                                side: rf.eyes[side].to_dict() for side in rf.eyes
-                            }
-            elif not plan_only and not comp.accepted:
+            p_dict = plan.to_dict()
+            p_dict["max_seam_ring_mae_u8"] = round(float(comp.max_seam_ring_mae_u8), 3)
+            p_dict["max_seam_ring_p95_u8"] = round(float(comp.max_seam_ring_p95_u8), 3)
+            p_dict["worst_seam_mae"] = (
+                None if comp.worst_seam_mae is None else comp.worst_seam_mae.to_dict()
+            )
+            p_dict["worst_seam_p95"] = (
+                None if comp.worst_seam_p95 is None else comp.worst_seam_p95.to_dict()
+            )
+            p_dict["failing_seam_frames"] = [f.to_dict() for f in comp.failing_frames]
+            p_dict["trajectory_attempts_count"] = len(exec_res.attempts)
+            p_dict["trajectory_attempts"] = [a.to_dict() for a in exec_res.attempts]
+
+            if comp.accepted:
+                if not plan_only:
+                    rendered_by_frame.update(comp.frames)
+                    p_dict["status"] = "reconstructed"
+                    for pf in plan.frames:
+                        fi = pf.target_spec.frame_index
+                        rf = comp.frames[fi]
+                        for entry in p_dict["per_frame"]:
+                            if entry["frame_index"] == fi:
+                                entry["compositing"] = {
+                                    side: rf.eyes[side].to_dict() for side in rf.eyes
+                                }
+                else:
+                    p_dict["status"] = "accepted"
+                p_dict["refusal_reasons"] = []
+            else:
                 p_dict["status"] = "refused"
                 p_dict["refusal_reasons"] = list(
                     dict.fromkeys(list(plan.refusal_reasons) + list(comp.refusal_reasons))
                 )
-                p_dict["max_seam_ring_mae_u8"] = round(float(comp.max_seam_ring_mae_u8), 3)
             final_stall_reports.append(p_dict)
 
             for k_idx, pf in enumerate(plan.frames):
@@ -618,6 +638,7 @@ def run_lid_recovery(
             {
                 "schema_version": SCHEMA_VERSION,
                 "package_revision": PACKAGE_REVISION,
+                "config": cfg.to_dict(),
                 "alignment": alignment,
                 "donor_pool_stats": pool_stats,
                 "eligible_donor_count": len(donor_pool),
@@ -644,7 +665,11 @@ def run_lid_recovery(
             if fi in rendered_by_frame:
                 plan_ref, k_idx = frame_plan_lookup[fi]
                 realized_cl: float | None = plan_ref.frames[k_idx].donor.raw_closure
-            elif plan_only and fi in frame_plan_lookup and frame_plan_lookup[fi][0].accepted:
+            elif (
+                plan_only
+                and fi in frame_plan_lookup
+                and composite_by_stall[frame_plan_lookup[fi][0].spec.stall_id].accepted
+            ):
                 plan_ref, k_idx = frame_plan_lookup[fi]
                 realized_cl = plan_ref.frames[k_idx].donor.raw_closure
             else:
@@ -691,6 +716,7 @@ def run_lid_recovery(
                 "schema_version": SCHEMA_VERSION,
                 "package_revision": PACKAGE_REVISION,
                 "mode": "plan_only",
+                "config": cfg.to_dict(),
                 "alignment": alignment,
                 "input_video": in_meta.to_dict(),
                 "ocular_trace_path": str(trace_path),
@@ -1019,6 +1045,14 @@ def inspect_run(diagnostics_path: Path) -> dict[str, Any]:
             "max_gaze_error_deg": s["max_gaze_error_deg"],
             "max_closure_error": s["max_closure_error"],
             "max_seam_ring_mae_u8": s.get("max_seam_ring_mae_u8"),
+            "max_seam_ring_p95_u8": s.get("max_seam_ring_p95_u8"),
+            "worst_seam_mae": s.get("worst_seam_mae"),
+            "worst_seam_p95": s.get("worst_seam_p95"),
+            "trajectory_attempts_count": s.get("trajectory_attempts_count"),
+            "exit_return_frame": s.get("exit_return_frame"),
+            "exit_closure_delta": s.get("exit_closure_delta"),
+            "exit_aperture_delta_norm": s.get("exit_aperture_delta_norm"),
+            "exit_velocity_mismatch": s.get("exit_velocity_mismatch"),
         }
         for s in data.get("stalls", [])
     ]

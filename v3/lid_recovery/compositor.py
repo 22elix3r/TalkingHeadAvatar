@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import math
 from typing import Any, Mapping, Sequence
 
-import cv2
 import numpy as np
 from scipy import sparse
 from scipy.sparse.linalg import spsolve
@@ -14,21 +12,40 @@ from scipy.sparse.linalg import spsolve
 from .contracts import (
     EYE_SIDES,
     LidRecoveryError,
+    OcularFrameRecord,
     REASON_ANCHOR_GEOMETRY_ERROR,
     REASON_BROW_CHEEK_INTRUSION,
     REASON_EMPTY_MASK,
+    REASON_LOW_FRAME_CONFIDENCE,
+    REASON_LOW_SPAN_CONFIDENCE,
+    REASON_LOW_TARGET_CONFIDENCE,
+    REASON_NO_VALID_DONORS,
     REASON_SEAM_PHOTOMETRIC_MISMATCH,
+    REASON_TRAJECTORY_FRAGMENTED,
+    REASON_UNTRUSTED_TARGET_GEOMETRY,
     RecoveryConfig,
+    StallSpanSpec,
 )
 from .geometry import (
     EyePeriocularMasks,
     FrameGeometry,
+    RgbPatch,
+    as_rgb_patch,
     build_eye_periocular_masks,
     fit_donor_to_target_geometry,
     linear_to_srgb_u8,
     srgb_u8_to_linear,
 )
-from .planner import PlannedStallFrame, StallPlan
+from .planner import DonorCandidate, PlannedStallFrame, StallPlan, plan_stall_trajectory
+from .seam import (
+    PairSeamAssessment,
+    SeamDiagnosticSample,
+    apply_gain_field,
+    fit_ring_gain_plane,
+    is_raw_gain_out_of_bounds,
+    measure_ring_seam_u8,
+    warp_donor_roi_linear,
+)
 
 
 @dataclass(frozen=True)
@@ -38,6 +55,9 @@ class EyeCompositeMetrics:
     side: str
     gain_rgb_dc: tuple[float, float, float]
     seam_ring_mae_u8: float
+    seam_ring_p95_u8: float
+    raw_dc_gain: tuple[float, float, float]
+    ring_pixel_count: int
     aperture_inside_safe_fraction: float
     modified_pixels: int
     mean_abs_diff_u8: float
@@ -50,7 +70,10 @@ class EyeCompositeMetrics:
         return {
             "side": self.side,
             "gain_rgb_dc": [round(float(v), 4) for v in self.gain_rgb_dc],
+            "raw_dc_gain": [round(float(v), 4) for v in self.raw_dc_gain],
             "seam_ring_mae_u8": round(float(self.seam_ring_mae_u8), 3),
+            "seam_ring_p95_u8": round(float(self.seam_ring_p95_u8), 3),
+            "ring_pixel_count": int(self.ring_pixel_count),
             "aperture_inside_safe_fraction": round(float(self.aperture_inside_safe_fraction), 4),
             "modified_pixels": int(self.modified_pixels),
             "mean_abs_diff_u8": round(float(self.mean_abs_diff_u8), 3),
@@ -92,6 +115,10 @@ class StallCompositeResult:
     refusal_reasons: tuple[str, ...] = field(default_factory=tuple)
     frames: Mapping[int, RenderedStallFrame] = field(default_factory=dict)
     max_seam_ring_mae_u8: float = 0.0
+    max_seam_ring_p95_u8: float = 0.0
+    worst_seam_mae: SeamDiagnosticSample | None = None
+    worst_seam_p95: SeamDiagnosticSample | None = None
+    failing_frames: tuple[SeamDiagnosticSample, ...] = field(default_factory=tuple)
 
 
 @dataclass
@@ -103,138 +130,16 @@ class _PreparedEyeStage:
     target_roi_u8: np.ndarray  # (H_roi, W_roi, 3) uint8
     gain_params: np.ndarray  # (3, 3) float64: per-channel [a, b_u, d_v]
     raw_dc_gain: np.ndarray  # (3,) float64 unclamped DC gain for mismatch detection
+    raw_gain_out_of_bounds: bool
     u_norm: np.ndarray  # (H_roi, W_roi) float32
     v_norm: np.ndarray  # (H_roi, W_roi) float32
-
-
-def _warp_donor_roi_linear(
-    donor_rgb_u8: np.ndarray,
-    eye_affine_2x3: np.ndarray,
-    x0: int,
-    y0: int,
-    x1: int,
-    y1: int,
-) -> np.ndarray:
-    """Warp donor image in linear light directly into target ROI (x0..x1, y0..y1)."""
-    w_roi = x1 - x0
-    h_roi = y1 - y0
-    # Crop tight donor bbox around inverse-mapped ROI corners to avoid converting the whole frame
-    inv_aff = cv2.invertAffineTransform(eye_affine_2x3.astype(np.float64))
-    corners_t = np.array(
-        [[x0, y0], [x1, y0], [x0, y1], [x1, y1]], dtype=np.float64
-    )
-    corners_d = corners_t @ inv_aff[:, :2].T + inv_aff[:, 2][None, :]
-    dh, dw = donor_rgb_u8.shape[:2]
-    dx0 = max(0, int(math.floor(float(np.min(corners_d[:, 0])))) - 4)
-    dy0 = max(0, int(math.floor(float(np.min(corners_d[:, 1])))) - 4)
-    dx1 = min(dw, int(math.ceil(float(np.max(corners_d[:, 0])))) + 5)
-    dy1 = min(dh, int(math.ceil(float(np.max(corners_d[:, 1])))) + 5)
-    if dx1 <= dx0 + 1 or dy1 <= dy0 + 1:
-        donor_lin = srgb_u8_to_linear(donor_rgb_u8)
-        m_shift = eye_affine_2x3.copy()
-        m_shift[0, 2] -= float(x0)
-        m_shift[1, 2] -= float(y0)
-        warped = cv2.warpAffine(
-            donor_lin,
-            m_shift,
-            (w_roi, h_roi),
-            flags=cv2.INTER_CUBIC,
-            borderMode=cv2.BORDER_REPLICATE,
-        )
-        return np.clip(warped, 0.0, 1.0).astype(np.float32)
-
-    sub_lin = srgb_u8_to_linear(donor_rgb_u8[dy0:dy1, dx0:dx1])
-    # Map local donor coords (x_d - dx0, y_d - dy0) -> local target ROI coords (x_t - x0, y_t - y0)
-    m_local = eye_affine_2x3.copy()
-    shift_d = eye_affine_2x3[:, :2] @ np.array([float(dx0), float(dy0)], dtype=np.float64)
-    m_local[:, 2] = eye_affine_2x3[:, 2] + shift_d - np.array([float(x0), float(y0)])
-    warped = cv2.warpAffine(
-        sub_lin,
-        m_local,
-        (w_roi, h_roi),
-        flags=cv2.INTER_CUBIC,
-        borderMode=cv2.BORDER_REPLICATE,
-    )
-    return np.clip(warped, 0.0, 1.0).astype(np.float32)
-
-
-def _fit_ring_gain_plane(
-    donor_lin: np.ndarray,
-    target_lin: np.ndarray,
-    ring_mask: np.ndarray,
-    cfg: RecoveryConfig,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Fit bounded spatially-varying linear-light gain plane on the stable periocular skin ring.
-
-    Returns ``(gain_params_3x3, raw_dc_gain_3, u_norm_grid, v_norm_grid)``.
-    """
-    h_roi, w_roi = ring_mask.shape
-    yy, xx = np.mgrid[0:h_roi, 0:w_roi].astype(np.float32)
-    ys, xs = np.nonzero(ring_mask)
-    if len(xs) == 0:
-        u_n = np.zeros((h_roi, w_roi), dtype=np.float32)
-        v_n = np.zeros((h_roi, w_roi), dtype=np.float32)
-        ident = np.array([[1.0, 0.0, 0.0]] * 3, dtype=np.float64)
-        return ident, np.ones(3, dtype=np.float64), u_n, v_n
-
-    cx = float(np.mean(xs))
-    cy = float(np.mean(ys))
-    rx = max(2.0, float(np.max(np.abs(xs - cx))))
-    ry = max(2.0, float(np.max(np.abs(ys - cy))))
-    u_n = ((xx - cx) / rx).astype(np.float32)
-    v_n = ((yy - cy) / ry).astype(np.float32)
-
-    u_s = u_n[ys, xs].astype(np.float64)
-    v_s = v_n[ys, xs].astype(np.float64)
-    gain_params = np.zeros((3, 3), dtype=np.float64)
-    raw_dc = np.ones(3, dtype=np.float64)
-
-    # Regularization keeps spatial slopes smooth and prevents overfitting narrow rings
-    reg = np.diag([0.08, 1.8, 1.8])
-    prior = np.array([0.08, 0.0, 0.0], dtype=np.float64)
-
-    for c in range(3):
-        d_c = donor_lin[ys, xs, c].astype(np.float64)
-        t_c = target_lin[ys, xs, c].astype(np.float64)
-        valid = d_c >= 0.015
-        if int(np.count_nonzero(valid)) < 12:
-            gain_params[c] = np.array([1.0, 0.0, 0.0])
-            raw_dc[c] = 1.0
-            continue
-        dv = d_c[valid]
-        tv = t_c[valid]
-        uv = u_s[valid]
-        vv = v_s[valid]
-        raw_dc[c] = float(np.median(tv / np.maximum(dv, 1e-4)))
-
-        design = np.stack([dv, dv * uv, dv * vv], axis=1)  # (N, 3)
-        w = np.ones(len(dv), dtype=np.float64)
-        theta = np.array([1.0, 0.0, 0.0], dtype=np.float64)
-        for _ in range(3):
-            dw = design * w[:, None]
-            lhs = dw.T @ design + reg
-            rhs = dw.T @ tv + prior
-            try:
-                theta = np.linalg.solve(lhs, rhs)
-            except np.linalg.LinAlgError:
-                theta = np.array([1.0, 0.0, 0.0], dtype=np.float64)
-                break
-            resid = np.abs(design @ theta - tv)
-            w = np.where(resid <= 0.04, 1.0, 0.04 / np.maximum(resid, 1e-5))
-
-        a_c = float(np.clip(theta[0], cfg.min_photometric_gain, cfg.max_photometric_gain))
-        b_c = float(np.clip(theta[1], -0.18, 0.18))
-        d_slope = float(np.clip(theta[2], -0.18, 0.18))
-        gain_params[c] = np.array([a_c, b_c, d_slope], dtype=np.float64)
-
-    return gain_params, raw_dc, u_n, v_n
 
 
 def _smooth_gain_sequence(
     gains: Sequence[np.ndarray],
     sigma: float,
 ) -> list[np.ndarray]:
-    """Smooth (3, 3) linear photometric gain planes smoothly across a stall span."""
+    """Smooth (3, 3) linear photometric gain planes smoothly across a contiguous sequence."""
     n = len(gains)
     if n <= 1 or sigma <= 0.0:
         return [g.copy() for g in gains]
@@ -248,20 +153,25 @@ def _smooth_gain_sequence(
     return out
 
 
-def _apply_gain_field(
-    donor_lin: np.ndarray,
-    gain_params: np.ndarray,
-    u_n: np.ndarray,
-    v_n: np.ndarray,
-    cfg: RecoveryConfig,
-) -> np.ndarray:
-    out = np.empty_like(donor_lin, dtype=np.float32)
-    lo = float(cfg.min_photometric_gain) * 0.92
-    hi = float(cfg.max_photometric_gain) * 1.05
-    for c in range(3):
-        a_c, b_c, d_c = gain_params[c]
-        g_field = np.clip(a_c + b_c * u_n + d_c * v_n, lo, hi).astype(np.float32)
-        out[..., c] = np.clip(donor_lin[..., c] * g_field, 0.0, 1.0)
+def _smooth_gain_sequence_by_segments(
+    gains: Sequence[np.ndarray],
+    donor_ids: Sequence[int],
+    sigma: float,
+    *,
+    per_segment: bool,
+) -> list[np.ndarray]:
+    """Smooth gain planes per contiguous donor run so exposure jumps never bleed across segments."""
+    n = len(gains)
+    if n <= 1 or sigma <= 0.0 or not per_segment:
+        return _smooth_gain_sequence(gains, sigma)
+    out: list[np.ndarray] = [g.copy() for g in gains]
+    seg_start = 0
+    for k in range(1, n + 1):
+        is_break = (k == n) or ((int(donor_ids[k]) - int(donor_ids[k - 1])) not in (0, 1, 2))
+        if is_break:
+            smoothed = _smooth_gain_sequence(gains[seg_start:k], sigma)
+            out[seg_start:k] = smoothed
+            seg_start = k
     return out
 
 
@@ -341,16 +251,18 @@ def _screened_harmonic_boundary_delta(
 
 def composite_stall_span(
     plan: StallPlan,
-    target_frames_rgb: Mapping[int, np.ndarray],
-    donor_frames_rgb: Mapping[int, np.ndarray],
+    target_frames_rgb: Mapping[int, np.ndarray | RgbPatch],
+    donor_frames_rgb: Mapping[int, np.ndarray | RgbPatch],
     geometries: Sequence[FrameGeometry],
     cfg: RecoveryConfig,
+    *,
+    verify_only: bool = False,
 ) -> StallCompositeResult:
     """Atomically render and validate all frames in an accepted stall span.
 
-    Performs per-eye stable-anchor warping, brow/cheek exclusion checks, span-wide temporally
-    smoothed photometric harmonization, screened harmonic seamless blending, and strict
-    pre-encode outside-mask / brow / cheek zero-change invariance assertions.
+    Evaluates ALL frames and BOTH eyes across the span before deciding pass/fail so that
+    worst-frame / worst-eye harmonized seam MAE and p95 diagnostics are always logged even on
+    failure, and no sparse harmonic PDE work is wasted on rejected trajectories.
     If ANY frame fails geometry, brow/cheek, or seam photometric checks, the ENTIRE stall span
     is atomically refused (passthrough) so no single-frame glitch or flicker can occur.
     """
@@ -359,17 +271,22 @@ def composite_stall_span(
             stall_id=plan.spec.stall_id,
             accepted=False,
             refusal_reasons=plan.refusal_reasons,
+            max_seam_ring_mae_u8=plan.max_seam_ring_mae_u8,
+            max_seam_ring_p95_u8=plan.max_seam_ring_p95_u8,
+            worst_seam_mae=plan.worst_seam_mae,
+            worst_seam_p95=plan.worst_seam_p95,
         )
 
-    # Stage 1: Prepare masks, warped linear ROIs, and raw per-frame photometric gain fits
+    # Stage 1: Prepare masks, warped linear ROIs, and raw per-frame photometric gain fits across ALL frames
     prepared_by_frame: list[tuple[PlannedStallFrame, dict[str, _PreparedEyeStage]]] = []
     refusal_reasons: list[str] = []
+    failing_samples: list[SeamDiagnosticSample] = []
 
     for pf in plan.frames:
         ti = pf.target_spec.frame_index
         di = pf.donor.frame_index
-        t_rgb = target_frames_rgb[ti]
-        d_rgb = donor_frames_rgb[di]
+        t_patch = as_rgb_patch(target_frames_rgb[ti])
+        d_src = donor_frames_rgb[di]
         t_geom = geometries[ti]
         d_geom = geometries[di]
 
@@ -378,10 +295,25 @@ def composite_stall_span(
             anc_fit = fit_donor_to_target_geometry(d_geom, t_geom, cfg)
         if not anc_fit.valid or anc_fit.eye_transforms is None or d_geom.eyes is None:
             refusal_reasons.append(REASON_ANCHOR_GEOMETRY_ERROR)
-            break
+            failing_samples.append(
+                SeamDiagnosticSample(
+                    frame_index=ti,
+                    donor_frame=di,
+                    side="binocular",
+                    seam_ring_mae_u8=0.0,
+                    seam_ring_p95_u8=0.0,
+                    raw_dc_gain=(1.0, 1.0, 1.0),
+                    ring_pixel_count=0,
+                    exceeded_mae=False,
+                    exceeded_p95=False,
+                    exceeded_raw_gain=False,
+                    reason=REASON_ANCHOR_GEOMETRY_ERROR,
+                )
+            )
+            continue
 
         eye_stages: dict[str, _PreparedEyeStage] = {}
-        frame_ok = True
+        frame_geom_ok = True
         for side in EYE_SIDES:
             eye_tf = anc_fit.eye_transforms[side]
             masks = build_eye_periocular_masks(
@@ -390,31 +322,55 @@ def composite_stall_span(
                 t_geom,
                 eye_tf.affine_2x3,
                 cfg,
+                compute_alpha=not verify_only,
             )
-            if masks.brow_cheek_intrusion:
-                refusal_reasons.append(REASON_BROW_CHEEK_INTRUSION)
-                frame_ok = False
-                break
-            if not np.any(masks.core_mask) or not np.any(masks.outer_mask):
-                refusal_reasons.append(REASON_EMPTY_MASK)
-                frame_ok = False
-                break
-
-            tgt_roi_u8 = t_rgb[masks.y0 : masks.y1, masks.x0 : masks.x1]
+            empty_mask = (not np.any(masks.core_mask)) or (not np.any(masks.outer_mask))
+            tgt_roi_u8 = t_patch.slice_roi_u8(masks.x0, masks.y0, masks.x1, masks.y1)
             tgt_roi_lin = srgb_u8_to_linear(tgt_roi_u8)
-            donor_roi_lin = _warp_donor_roi_linear(
-                d_rgb, eye_tf.affine_2x3, masks.x0, masks.y0, masks.x1, masks.y1
+            donor_roi_lin = warp_donor_roi_linear(
+                d_src, eye_tf.affine_2x3, masks.x0, masks.y0, masks.x1, masks.y1
             )
-            g_params, raw_dc, u_n, v_n = _fit_ring_gain_plane(
+            g_params, raw_dc, u_n, v_n = fit_ring_gain_plane(
                 donor_roi_lin, tgt_roi_lin, masks.ring_mask, cfg
             )
-            # Fail closed if raw lighting/exposure ratio is wildly outside physical range
-            if float(np.min(raw_dc)) < cfg.min_photometric_gain * 0.80 or float(
-                np.max(raw_dc)
-            ) > cfg.max_photometric_gain * 1.20:
-                refusal_reasons.append(REASON_SEAM_PHOTOMETRIC_MISMATCH)
-                frame_ok = False
-                break
+            raw_oob = is_raw_gain_out_of_bounds(raw_dc, cfg)
+
+            if masks.brow_cheek_intrusion:
+                refusal_reasons.append(REASON_BROW_CHEEK_INTRUSION)
+                frame_geom_ok = False
+                failing_samples.append(
+                    SeamDiagnosticSample(
+                        frame_index=ti,
+                        donor_frame=di,
+                        side=side,
+                        seam_ring_mae_u8=0.0,
+                        seam_ring_p95_u8=0.0,
+                        raw_dc_gain=(float(raw_dc[0]), float(raw_dc[1]), float(raw_dc[2])),
+                        ring_pixel_count=int(np.count_nonzero(masks.ring_mask)),
+                        exceeded_mae=False,
+                        exceeded_p95=False,
+                        exceeded_raw_gain=raw_oob,
+                        reason=REASON_BROW_CHEEK_INTRUSION,
+                    )
+                )
+            elif empty_mask:
+                refusal_reasons.append(REASON_EMPTY_MASK)
+                frame_geom_ok = False
+                failing_samples.append(
+                    SeamDiagnosticSample(
+                        frame_index=ti,
+                        donor_frame=di,
+                        side=side,
+                        seam_ring_mae_u8=0.0,
+                        seam_ring_p95_u8=0.0,
+                        raw_dc_gain=(float(raw_dc[0]), float(raw_dc[1]), float(raw_dc[2])),
+                        ring_pixel_count=int(np.count_nonzero(masks.ring_mask)),
+                        exceeded_mae=False,
+                        exceeded_p95=False,
+                        exceeded_raw_gain=raw_oob,
+                        reason=REASON_EMPTY_MASK,
+                    )
+                )
 
             eye_stages[side] = _PreparedEyeStage(
                 side=side,
@@ -424,34 +380,117 @@ def composite_stall_span(
                 target_roi_u8=tgt_roi_u8,
                 gain_params=g_params,
                 raw_dc_gain=raw_dc,
+                raw_gain_out_of_bounds=raw_oob,
                 u_norm=u_n,
                 v_norm=v_n,
             )
-        if not frame_ok:
-            break
-        prepared_by_frame.append((pf, eye_stages))
+
+        if frame_geom_ok or len(eye_stages) == 2:
+            prepared_by_frame.append((pf, eye_stages))
+
+    # Stage 2: Smooth per-eye photometric gain planes (per contiguous donor segment by default)
+    smoothed_gains: dict[str, list[np.ndarray]] = {}
+    prep_donor_ids = [pf.donor.frame_index for pf, _ in prepared_by_frame]
+    for side in EYE_SIDES:
+        raw_seq = [stages[side].gain_params for _, stages in prepared_by_frame]
+        smoothed_gains[side] = _smooth_gain_sequence_by_segments(
+            raw_seq,
+            prep_donor_ids,
+            cfg.temporal_gain_smooth_sigma,
+            per_segment=cfg.smooth_gain_per_segment,
+        )
+
+    # Stage 3A: Evaluate harmonized per-eye seam MAE & p95 across ALL frames & BOTH eyes
+    # before running sparse harmonic solves so refusal logs exact worst frame/eye/values.
+    harm_cache: list[dict[str, tuple[np.ndarray, np.ndarray, float, float, int]]] = []
+    max_ring_mae = 0.0
+    max_ring_p95 = 0.0
+    worst_mae_sample: SeamDiagnosticSample | None = None
+    worst_p95_sample: SeamDiagnosticSample | None = None
+
+    for k, (pf, stages) in enumerate(prepared_by_frame):
+        ti = pf.target_spec.frame_index
+        di = pf.donor.frame_index
+        frame_harm: dict[str, tuple[np.ndarray, np.ndarray, float, float, int]] = {}
+        for side in EYE_SIDES:
+            st = stages[side]
+            m = st.masks
+            g_smooth = smoothed_gains[side][k]
+            donor_harm_lin = apply_gain_field(st.donor_roi_lin, g_smooth, st.u_norm, st.v_norm, cfg)
+            harm_u8 = linear_to_srgb_u8(donor_harm_lin)
+            ring_mae, ring_p95, ring_count = measure_ring_seam_u8(
+                harm_u8, st.target_roi_u8, m.ring_mask
+            )
+            exceeded_mae = ring_mae > cfg.max_seam_ring_mae_u8
+            exceeded_p95 = ring_p95 > cfg.max_seam_ring_p95_u8
+            seam_bad = exceeded_mae or exceeded_p95 or st.raw_gain_out_of_bounds
+            sample = SeamDiagnosticSample(
+                frame_index=ti,
+                donor_frame=di,
+                side=side,
+                seam_ring_mae_u8=ring_mae,
+                seam_ring_p95_u8=ring_p95,
+                raw_dc_gain=(
+                    float(st.raw_dc_gain[0]),
+                    float(st.raw_dc_gain[1]),
+                    float(st.raw_dc_gain[2]),
+                ),
+                ring_pixel_count=ring_count,
+                exceeded_mae=exceeded_mae,
+                exceeded_p95=exceeded_p95,
+                exceeded_raw_gain=st.raw_gain_out_of_bounds,
+                reason=REASON_SEAM_PHOTOMETRIC_MISMATCH if seam_bad else None,
+            )
+            if worst_mae_sample is None or ring_mae > max_ring_mae:
+                max_ring_mae = ring_mae
+                worst_mae_sample = sample
+            if worst_p95_sample is None or ring_p95 > max_ring_p95:
+                max_ring_p95 = ring_p95
+                worst_p95_sample = sample
+            if seam_bad:
+                refusal_reasons.append(REASON_SEAM_PHOTOMETRIC_MISMATCH)
+                failing_samples.append(sample)
+
+            frame_harm[side] = (donor_harm_lin, harm_u8, ring_mae, ring_p95, ring_count)
+        harm_cache.append(frame_harm)
 
     if refusal_reasons:
         return StallCompositeResult(
             stall_id=plan.spec.stall_id,
             accepted=False,
             refusal_reasons=tuple(dict.fromkeys(refusal_reasons)),
+            max_seam_ring_mae_u8=max_ring_mae,
+            max_seam_ring_p95_u8=max_ring_p95,
+            worst_seam_mae=worst_mae_sample,
+            worst_seam_p95=worst_p95_sample,
+            failing_frames=tuple(failing_samples),
         )
 
-    # Stage 2: Smooth per-eye photometric gain planes smoothly across the stall span
-    smoothed_gains: dict[str, list[np.ndarray]] = {}
-    for side in EYE_SIDES:
-        raw_seq = [stages[side].gain_params for _, stages in prepared_by_frame]
-        smoothed_gains[side] = _smooth_gain_sequence(raw_seq, cfg.temporal_gain_smooth_sigma)
+    if verify_only:
+        return StallCompositeResult(
+            stall_id=plan.spec.stall_id,
+            accepted=True,
+            refusal_reasons=(),
+            frames={},
+            max_seam_ring_mae_u8=max_ring_mae,
+            max_seam_ring_p95_u8=max_ring_p95,
+            worst_seam_mae=worst_mae_sample,
+            worst_seam_p95=worst_p95_sample,
+            failing_frames=(),
+        )
 
-    # Stage 3: Render each frame with screened harmonic seamless blending & verify all invariants
+    # Stage 3B: Render each frame with screened harmonic seamless blending & verify all invariants
     rendered_frames: dict[int, RenderedStallFrame] = {}
-    max_ring_mae = 0.0
 
     for k, (pf, stages) in enumerate(prepared_by_frame):
         ti = pf.target_spec.frame_index
         di = pf.donor.frame_index
-        src_rgb = target_frames_rgb[ti]
+        src_obj = target_frames_rgb[ti]
+        if isinstance(src_obj, RgbPatch):
+            raise LidRecoveryError(
+                f"Full target RGB frame required for rendering frame {ti} when verify_only=False"
+            )
+        src_rgb = src_obj
         h, w = src_rgb.shape[:2]
 
         out_rgb = src_rgb.copy()
@@ -465,27 +504,14 @@ def composite_stall_span(
             st = stages[side]
             m = st.masks
             g_smooth = smoothed_gains[side][k]
-            donor_harm_lin = _apply_gain_field(st.donor_roi_lin, g_smooth, st.u_norm, st.v_norm, cfg)
+            donor_harm_lin, harm_u8, ring_mae, ring_p95, ring_count = harm_cache[k][side]
 
-            # Check post-harmonization skin-ring MAE & p95 (catches localized occluders on one edge!)
-            harm_u8 = linear_to_srgb_u8(donor_harm_lin)
-            if np.any(m.ring_mask):
-                ring_diff = np.abs(
-                    harm_u8[m.ring_mask].astype(np.int16)
-                    - st.target_roi_u8[m.ring_mask].astype(np.int16)
-                )
-                ring_mae = float(np.mean(ring_diff))
-                ring_p95 = float(np.percentile(np.max(ring_diff, axis=-1), 95))
-            else:
-                ring_mae = 0.0
-                ring_p95 = 0.0
-            max_ring_mae = max(max_ring_mae, ring_mae)
-            if ring_mae > cfg.max_seam_ring_mae_u8 or ring_p95 > cfg.max_seam_ring_p95_u8:
-                return StallCompositeResult(
-                    stall_id=plan.spec.stall_id,
-                    accepted=False,
-                    refusal_reasons=(REASON_SEAM_PHOTOMETRIC_MISMATCH,),
-                    max_seam_ring_mae_u8=max_ring_mae,
+            # Anti-double-iris invariant: both donor and target eye apertures inside safe orbital
+            # bounds must be strictly locked to alpha == 1.0 (never crossfading two irises!)
+            eye_ap_union = (m.donor_aperture_mask | m.target_aperture_mask) & m.safe_orbital_mask
+            if np.any(eye_ap_union) and float(np.min(m.alpha[eye_ap_union])) < 0.9999:
+                raise LidRecoveryError(
+                    f"Anti-double-iris alpha lock violated at frame {ti} ({side})"
                 )
 
             delta_lin = _screened_harmonic_boundary_delta(
@@ -528,6 +554,13 @@ def composite_stall_span(
                     float(g_smooth[2, 0]),
                 ),
                 seam_ring_mae_u8=ring_mae,
+                seam_ring_p95_u8=ring_p95,
+                raw_dc_gain=(
+                    float(st.raw_dc_gain[0]),
+                    float(st.raw_dc_gain[1]),
+                    float(st.raw_dc_gain[2]),
+                ),
+                ring_pixel_count=ring_count,
                 aperture_inside_safe_fraction=m.aperture_inside_safe_fraction,
                 modified_pixels=in_changed,
                 mean_abs_diff_u8=in_mean,
@@ -581,4 +614,267 @@ def composite_stall_span(
         refusal_reasons=(),
         frames=rendered_frames,
         max_seam_ring_mae_u8=max_ring_mae,
+        max_seam_ring_p95_u8=max_ring_p95,
+        worst_seam_mae=worst_mae_sample,
+        worst_seam_p95=worst_p95_sample,
+        failing_frames=(),
+    )
+
+
+@dataclass(frozen=True)
+class StallAttemptSummary:
+    """Structured diagnostic record for one planned/verified coherent trajectory attempt."""
+
+    attempt_index: int
+    status: str  # "accepted" | "rejected_planner" | "rejected_compositor"
+    donor_ids: tuple[int, ...]
+    donor_segments: tuple[tuple[int, int], ...]
+    num_jumps: int
+    min_confidence: float
+    mean_confidence: float
+    max_seam_ring_mae_u8: float
+    max_seam_ring_p95_u8: float
+    worst_seam_mae: SeamDiagnosticSample | None
+    worst_seam_p95: SeamDiagnosticSample | None
+    refusal_reasons: tuple[str, ...]
+    failing_frames_count: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "attempt_index": int(self.attempt_index),
+            "status": self.status,
+            "donor_ids": list(self.donor_ids),
+            "donor_segments": [list(seg) for seg in self.donor_segments],
+            "num_jumps": int(self.num_jumps),
+            "min_confidence": round(float(self.min_confidence), 4),
+            "mean_confidence": round(float(self.mean_confidence), 4),
+            "max_seam_ring_mae_u8": round(float(self.max_seam_ring_mae_u8), 3),
+            "max_seam_ring_p95_u8": round(float(self.max_seam_ring_p95_u8), 3),
+            "worst_seam_mae": (
+                None if self.worst_seam_mae is None else self.worst_seam_mae.to_dict()
+            ),
+            "worst_seam_p95": (
+                None if self.worst_seam_p95 is None else self.worst_seam_p95.to_dict()
+            ),
+            "refusal_reasons": list(self.refusal_reasons),
+            "failing_frames_count": int(self.failing_frames_count),
+        }
+
+
+@dataclass(frozen=True)
+class StallRecoveryExecution:
+    """Final stall plan, composite verification/render result, and bounded retry history."""
+
+    plan: StallPlan
+    composite: StallCompositeResult
+    attempts: tuple[StallAttemptSummary, ...]
+
+
+def _split_planned_segments(
+    frames: Sequence[PlannedStallFrame],
+) -> list[tuple[tuple[int, int], list[PlannedStallFrame]]]:
+    if not frames:
+        return []
+    groups: list[list[PlannedStallFrame]] = [[frames[0]]]
+    for pf in frames[1:]:
+        prev_d = groups[-1][-1].donor.frame_index
+        cur_d = pf.donor.frame_index
+        if (cur_d - prev_d) in (0, 1, 2):
+            groups[-1].append(pf)
+        else:
+            groups.append([pf])
+    return [((g[0].donor.frame_index, g[-1].donor.frame_index), g) for g in groups]
+
+
+def _comp_violation_score(comp: StallCompositeResult, cfg: RecoveryConfig) -> float:
+    return max(
+        comp.max_seam_ring_mae_u8 / max(1e-6, cfg.max_seam_ring_mae_u8),
+        comp.max_seam_ring_p95_u8 / max(1e-6, cfg.max_seam_ring_p95_u8),
+    )
+
+
+def plan_and_composite_stall(
+    spec: StallSpanSpec,
+    records: Sequence[OcularFrameRecord],
+    geometries: Sequence[FrameGeometry],
+    donors: Sequence[DonorCandidate],
+    target_frames_rgb: Mapping[int, np.ndarray | RgbPatch],
+    donor_frames_rgb: Mapping[int, np.ndarray | RgbPatch],
+    cfg: RecoveryConfig,
+    *,
+    verify_only: bool = False,
+) -> StallRecoveryExecution:
+    """Plan seam-aware coherent donor trajectory and retry bounded alternates on rejection.
+
+    Preserves strict color limits and occlusion protections: every accepted trajectory must pass
+    the full span-level ``composite_stall_span`` checks. On refusal, logs exact worst frame/eye
+    and harmonized seam MAE/p95 values across all attempted coherent trajectories.
+    """
+    seam_cache: dict[tuple[int, int], PairSeamAssessment] = {}
+    excluded_pairs: set[tuple[int, int]] = set()
+    failed_segment_ranges: list[tuple[int, int]] = []
+    attempts: list[StallAttemptSummary] = []
+
+    best_rejected_plan: StallPlan | None = None
+    best_rejected_comp: StallCompositeResult | None = None
+    best_rejected_score = float("inf")
+    last_plan: StallPlan | None = None
+    last_comp: StallCompositeResult | None = None
+
+    max_attempts = 1 + int(cfg.max_trajectory_retries)
+    for attempt_idx in range(max_attempts):
+        plan = plan_stall_trajectory(
+            spec,
+            records,
+            geometries,
+            donors,
+            cfg,
+            target_rgb=target_frames_rgb,
+            donor_rgb=donor_frames_rgb,
+            seam_cache=seam_cache,
+            excluded_pairs=excluded_pairs if excluded_pairs else None,
+        )
+        last_plan = plan
+
+        if not plan.accepted:
+            comp_ref = StallCompositeResult(
+                stall_id=spec.stall_id,
+                accepted=False,
+                refusal_reasons=plan.refusal_reasons,
+                max_seam_ring_mae_u8=plan.max_seam_ring_mae_u8,
+                max_seam_ring_p95_u8=plan.max_seam_ring_p95_u8,
+                worst_seam_mae=plan.worst_seam_mae,
+                worst_seam_p95=plan.worst_seam_p95,
+            )
+            last_comp = comp_ref
+            attempts.append(
+                StallAttemptSummary(
+                    attempt_index=attempt_idx,
+                    status="rejected_planner",
+                    donor_ids=plan.donor_ids,
+                    donor_segments=plan.donor_segments,
+                    num_jumps=plan.num_jumps,
+                    min_confidence=plan.min_confidence,
+                    mean_confidence=plan.mean_confidence,
+                    max_seam_ring_mae_u8=plan.max_seam_ring_mae_u8,
+                    max_seam_ring_p95_u8=plan.max_seam_ring_p95_u8,
+                    worst_seam_mae=plan.worst_seam_mae,
+                    worst_seam_p95=plan.worst_seam_p95,
+                    refusal_reasons=plan.refusal_reasons,
+                    failing_frames_count=len(plan.infeasible_seam_steps),
+                )
+            )
+            # Stop immediately if no feasible path exists or target itself is untrusted
+            if (
+                not plan.frames
+                or REASON_NO_VALID_DONORS in plan.refusal_reasons
+                or REASON_UNTRUSTED_TARGET_GEOMETRY in plan.refusal_reasons
+                or REASON_LOW_TARGET_CONFIDENCE in plan.refusal_reasons
+                or attempt_idx + 1 >= max_attempts
+            ):
+                break
+
+            before_sz = len(excluded_pairs)
+            if (
+                REASON_LOW_FRAME_CONFIDENCE in plan.refusal_reasons
+                or REASON_LOW_SPAN_CONFIDENCE in plan.refusal_reasons
+            ):
+                worst_pf = min(plan.frames, key=lambda pf: pf.match.confidence)
+                excluded_pairs.add((worst_pf.target_spec.frame_index, worst_pf.donor.frame_index))
+            elif REASON_TRAJECTORY_FRAGMENTED in plan.refusal_reasons:
+                seg_groups = _split_planned_segments(plan.frames)
+                smallest_seg = min(seg_groups, key=lambda item: (len(item[1]), -item[1][0].match.unary_cost))
+                for pf in smallest_seg[1]:
+                    excluded_pairs.add((pf.target_spec.frame_index, pf.donor.frame_index))
+            if len(excluded_pairs) == before_sz:
+                break
+            continue
+
+        comp = composite_stall_span(
+            plan,
+            target_frames_rgb,
+            donor_frames_rgb,
+            geometries,
+            cfg,
+            verify_only=verify_only,
+        )
+        last_comp = comp
+        attempts.append(
+            StallAttemptSummary(
+                attempt_index=attempt_idx,
+                status="accepted" if comp.accepted else "rejected_compositor",
+                donor_ids=plan.donor_ids,
+                donor_segments=plan.donor_segments,
+                num_jumps=plan.num_jumps,
+                min_confidence=plan.min_confidence,
+                mean_confidence=plan.mean_confidence,
+                max_seam_ring_mae_u8=comp.max_seam_ring_mae_u8,
+                max_seam_ring_p95_u8=comp.max_seam_ring_p95_u8,
+                worst_seam_mae=comp.worst_seam_mae,
+                worst_seam_p95=comp.worst_seam_p95,
+                refusal_reasons=comp.refusal_reasons,
+                failing_frames_count=len(comp.failing_frames),
+            )
+        )
+        if comp.accepted:
+            return StallRecoveryExecution(
+                plan=plan,
+                composite=comp,
+                attempts=tuple(attempts),
+            )
+
+        v_score = _comp_violation_score(comp, cfg)
+        if best_rejected_comp is None or v_score < best_rejected_score:
+            best_rejected_score = v_score
+            best_rejected_plan = plan
+            best_rejected_comp = comp
+
+        if attempt_idx + 1 >= max_attempts:
+            break
+
+        before_sz = len(excluded_pairs)
+        failed_frame_set: set[int] = set()
+        for fs in comp.failing_frames:
+            excluded_pairs.add((fs.frame_index, fs.donor_frame))
+            failed_frame_set.add(fs.frame_index)
+
+        # If a contiguous donor segment fails on >=2 target frames, has <=2 frames, or overlaps
+        # a previously failed donor neighborhood, exclude that donor range for those target frames
+        # so retries move to a genuinely alternate coherent donor sequence instead of shifting +1.
+        for seg_bounds, seg_frames in _split_planned_segments(plan.frames):
+            seg_fail_count = sum(
+                1 for pf in seg_frames if pf.target_spec.frame_index in failed_frame_set
+            )
+            if seg_fail_count == 0:
+                continue
+            seg_lo, seg_hi = seg_bounds
+            overlapping = [
+                (p_lo, p_hi)
+                for p_lo, p_hi in failed_segment_ranges
+                if seg_lo <= p_hi + 2 and p_lo <= seg_hi + 2
+            ]
+            failed_segment_ranges.append(seg_bounds)
+            if seg_fail_count >= 2 or len(seg_frames) <= 2 or len(overlapping) > 0:
+                excl_lo = min([seg_lo, *(p_lo for p_lo, _ in overlapping)])
+                excl_hi = max([seg_hi, *(p_hi for _, p_hi in overlapping)])
+                for pf in seg_frames:
+                    for d_id in range(excl_lo, excl_hi + 1):
+                        excluded_pairs.add((pf.target_spec.frame_index, d_id))
+
+        if len(excluded_pairs) == before_sz:
+            break
+
+    # All attempts refused: report best rejected composite attempt (if any reached compositing)
+    # so diagnostics always include real worst frame/eye/MAE/p95 alongside full attempt history.
+    if best_rejected_plan is not None and best_rejected_comp is not None:
+        return StallRecoveryExecution(
+            plan=best_rejected_plan,
+            composite=best_rejected_comp,
+            attempts=tuple(attempts),
+        )
+    assert last_plan is not None and last_comp is not None
+    return StallRecoveryExecution(
+        plan=last_plan,
+        composite=last_comp,
+        attempts=tuple(attempts),
     )

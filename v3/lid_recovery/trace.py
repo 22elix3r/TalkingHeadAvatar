@@ -581,17 +581,101 @@ def _is_core_stall_candidate(rec: OcularFrameRecord, cfg: RecoveryConfig) -> boo
     return (rec.raw_mean_closure - rec.cor_mean_closure) >= cfg.min_reopen_delta
 
 
+def is_protected_or_new_blink_frame(rec: OcularFrameRecord, cfg: RecoveryConfig) -> bool:
+    """True if frame belongs to a protected closure, stall, or new blink onset that must not be settled."""
+    return (
+        rec.cor_stall_corrected
+        or is_directed_closure_frame(rec)
+        or is_expressive_closure_frame(rec, cfg)
+        or rec.cor_lid_phase != "open"
+        or rec.cor_closure_classification != "none"
+        or rec.raw_observed_lid_phase in ("closing", "closed")
+        or rec.raw_mean_closure is None
+    )
+
+
+def _forward_reopening_drop(
+    records: Sequence[OcularFrameRecord],
+    fi: int,
+    cfg: RecoveryConfig,
+    *,
+    horizon: int = 2,
+) -> float:
+    """Return max further closure decrease over the next ``horizon`` unprotected open frames."""
+    cur_cl = records[fi].raw_mean_closure
+    if cur_cl is None:
+        return 0.0
+    min_future = cur_cl
+    n = len(records)
+    for m in range(fi + 1, min(n, fi + 1 + horizon)):
+        rm = records[m]
+        if is_protected_or_new_blink_frame(rm, cfg):
+            break
+        assert rm.raw_mean_closure is not None
+        # Stop lookahead immediately if lids begin closing again (new blink onset)
+        if rm.raw_mean_closure > cur_cl + cfg.settle_reclose_abort_delta:
+            break
+        if rm.raw_mean_closure < min_future:
+            min_future = rm.raw_mean_closure
+    return max(0.0, float(cur_cl - min_future))
+
+
+def is_stably_reopened_frame(
+    records: Sequence[OcularFrameRecord],
+    fi: int,
+    cfg: RecoveryConfig,
+) -> bool:
+    """True when frame ``fi`` is a stable, naturally reopened frame after a blink/stall."""
+    if fi < 0 or fi >= len(records):
+        return False
+    rec = records[fi]
+    if is_protected_or_new_blink_frame(rec, cfg):
+        return False
+    assert rec.raw_mean_closure is not None
+    if (
+        rec.raw_observed_lid_phase != "open"
+        or rec.raw_left_iris_occluded
+        or rec.raw_right_iris_occluded
+        or rec.raw_mean_closure > cfg.open_closure_max
+    ):
+        return False
+
+    future_drop = _forward_reopening_drop(records, fi, cfg, horizon=2)
+    if future_drop > cfg.settle_stable_closure_vel_max:
+        return False
+
+    both_smeared = rec.raw_left_iris_smeared and rec.raw_right_iris_smeared
+    clean_open = (
+        not rec.raw_left_iris_smeared
+        and not rec.raw_right_iris_smeared
+        and rec.gaze_observation_accepted
+    )
+    if rec.raw_mean_closure <= cfg.settle_stable_closure_max:
+        return (not both_smeared) or rec.raw_mean_closure <= 0.03
+    # Slightly hooded/relaxed open resting state that has fully plateaued cleanly
+    return clean_open and future_drop <= 0.015
+
+
 def _find_nearest_clean_open(
     records: Sequence[OcularFrameRecord],
     start_idx: int,
     step: int,
     max_search: int,
     cfg: RecoveryConfig,
+    *,
+    stop_on_blink: bool = False,
 ) -> int | None:
     idx = start_idx
     steps = 0
     while 0 <= idx < len(records) and steps < max_search:
         r = records[idx]
+        if stop_on_blink and (
+            is_directed_closure_frame(r)
+            or is_expressive_closure_frame(r, cfg)
+            or r.raw_observed_lid_phase in ("closing", "closed")
+            or r.cor_closure_classification not in ("none", "false_stall")
+        ):
+            break
         if (
             not r.cor_stall_corrected
             and not is_directed_closure_frame(r)
@@ -660,34 +744,134 @@ def detect_stall_spans(
             claimed_indices.add(fi)
 
         eff_end = core_end
+        settle_indices: list[int] = []
         if cfg.settle_post_stall_reopening and cfg.max_post_stall_settle_frames > 0:
-            prev_raw = records[core_end].raw_mean_closure or 1.0
-            prev_tgt = records[core_end].cor_mean_closure
-            for offset in range(1, cfg.max_post_stall_settle_frames + 1):
-                fi = core_end + offset
-                if fi >= n or core_flags[fi] or fi in claimed_indices:
-                    break
+            prev_raw = records[core_end].raw_mean_closure
+            assert prev_raw is not None
+            min_raw_seen = prev_raw
+
+            if cfg.adaptive_post_stall_settle:
+                for offset in range(1, cfg.max_post_stall_settle_frames + 1):
+                    fi = core_end + offset
+                    if fi >= n or core_flags[fi] or fi in claimed_indices:
+                        break
+                    rec = records[fi]
+                    if is_protected_or_new_blink_frame(rec, cfg):
+                        break
+                    assert rec.raw_mean_closure is not None
+                    cur_raw = rec.raw_mean_closure
+
+                    # Hard new-blink / re-closure guard: abort immediately if lids start closing
+                    if (
+                        cur_raw > prev_raw + cfg.settle_reclose_abort_delta
+                        or cur_raw > min_raw_seen + cfg.settle_reclose_abort_delta
+                    ):
+                        break
+
+                    # Allow crossing a tiny 1-frame micro-plateau (0 < delta <= abort_delta) ONLY
+                    # when the very next frame is unprotected and clearly resumes the same reopening
+                    if cur_raw > prev_raw:
+                        if fi + 1 >= n or core_flags[fi + 1] or fi + 1 in claimed_indices:
+                            break
+                        next_rec = records[fi + 1]
+                        if is_protected_or_new_blink_frame(next_rec, cfg):
+                            break
+                        assert next_rec.raw_mean_closure is not None
+                        if next_rec.raw_mean_closure >= min_raw_seen - cfg.settle_plateau_lookahead_drop:
+                            break
+
+                    # Stop BEFORE the first stable naturally reopened frame
+                    if is_stably_reopened_frame(records, fi, cfg):
+                        break
+
+                    settle_indices.append(fi)
+                    claimed_indices.add(fi)
+                    eff_end = fi
+                    prev_raw = cur_raw
+                    if cur_raw < min_raw_seen:
+                        min_raw_seen = cur_raw
+            else:
+                # Legacy baseline v1 fixed reopening settle (reproducible via --legacy-post-stall-settle / --baseline-v1)
+                for offset in range(1, cfg.max_post_stall_settle_frames + 1):
+                    fi = core_end + offset
+                    if fi >= n or core_flags[fi] or fi in claimed_indices:
+                        break
+                    rec = records[fi]
+                    if (
+                        rec.cor_stall_corrected
+                        or is_directed_closure_frame(rec)
+                        or is_expressive_closure_frame(rec, cfg)
+                    ):
+                        break
+                    if (
+                        rec.cor_lid_phase != "open"
+                        or rec.cor_closure_classification != "none"
+                        or rec.raw_observed_lid_phase != "reopening"
+                    ):
+                        break
+                    if (
+                        rec.raw_mean_closure is None
+                        or rec.raw_mean_closure < cfg.post_stall_settle_min_raw_closure
+                        or rec.raw_mean_closure >= prev_raw
+                    ):
+                        break
+                    settle_indices.append(fi)
+                    claimed_indices.add(fi)
+                    eff_end = fi
+                    prev_raw = rec.raw_mean_closure
+
+        # Identify first stable naturally reopened return frame after eff_end
+        ret_idx: int | None = None
+        if eff_end + 1 < n:
+            ret_rec = records[eff_end + 1]
+            if (
+                not is_protected_or_new_blink_frame(ret_rec, cfg)
+                and not ret_rec.raw_left_iris_occluded
+                and not ret_rec.raw_right_iris_occluded
+            ):
+                ret_idx = eff_end + 1
+
+        if cfg.adaptive_post_stall_settle:
+            if ret_idx is not None and is_stably_reopened_frame(records, ret_idx, cfg):
+                post_open: int | None = ret_idx
+            else:
+                # Search forward for first stable reopened frame without jumping across a new blink
+                post_open = None
+                for probe in range(eff_end + 1, min(n, eff_end + 1 + 12)):
+                    if is_protected_or_new_blink_frame(records[probe], cfg):
+                        break
+                    if is_stably_reopened_frame(records, probe, cfg):
+                        post_open = probe
+                        break
+                if post_open is None:
+                    post_open = _find_nearest_clean_open(
+                        records, eff_end + 1, +1, 12, cfg, stop_on_blink=True
+                    )
+        else:
+            post_open = _find_nearest_clean_open(records, eff_end + 1, +1, 12, cfg)
+
+        # Build post_stall_settle target specs smoothly approaching the return frame without overshooting
+        if settle_indices:
+            start_cl = records[core_end].cor_mean_closure
+            if (
+                cfg.adaptive_post_stall_settle
+                and ret_idx is not None
+                and records[ret_idx].raw_mean_closure is not None
+            ):
+                end_cl = min(float(records[ret_idx].raw_mean_closure), cfg.open_closure_max)
+            else:
+                end_cl = min(start_cl, 0.04)
+
+            n_set = len(settle_indices)
+            prev_tgt = start_cl
+            for k_set, fi in enumerate(settle_indices, start=1):
                 rec = records[fi]
-                if (
-                    rec.cor_stall_corrected
-                    or is_directed_closure_frame(rec)
-                    or is_expressive_closure_frame(rec, cfg)
-                ):
-                    break
-                if (
-                    rec.cor_lid_phase != "open"
-                    or rec.cor_closure_classification != "none"
-                    or rec.raw_observed_lid_phase != "reopening"
-                ):
-                    break
-                if (
-                    rec.raw_mean_closure is None
-                    or rec.raw_mean_closure < cfg.post_stall_settle_min_raw_closure
-                    or rec.raw_mean_closure >= prev_raw
-                ):
-                    break
-                # Smoothly maintain open visibility across the generator's delayed reopen lag
-                tgt_cl = min(prev_tgt, 0.04)
+                assert rec.raw_mean_closure is not None
+                if cfg.adaptive_post_stall_settle:
+                    frac = float(k_set) / float(n_set + 1)
+                    tgt_cl = start_cl + frac * (end_cl - start_cl)
+                else:
+                    tgt_cl = min(prev_tgt, 0.04)
                 gaze_grounded = (
                     rec.gaze_control_confidence > 0.0 and rec.cor_gaze_phase != "tracking_loss"
                 )
@@ -705,13 +889,9 @@ def detect_stall_spans(
                         gaze_grounded=gaze_grounded,
                     )
                 )
-                claimed_indices.add(fi)
-                eff_end = fi
-                prev_raw = rec.raw_mean_closure
                 prev_tgt = tgt_cl
 
         pre_open = _find_nearest_clean_open(records, core_start - 1, -1, 20, cfg)
-        post_open = _find_nearest_clean_open(records, eff_end + 1, +1, 12, cfg)
         stall_spans.append(
             StallSpanSpec(
                 stall_id=stall_id,
@@ -722,6 +902,11 @@ def detect_stall_spans(
                 frames=tuple(frame_specs),
                 pre_blink_open_frame=pre_open,
                 post_stall_open_frame=post_open,
+                exit_return_frame=(
+                    (ret_idx if ret_idx is not None else post_open)
+                    if cfg.adaptive_post_stall_settle
+                    else post_open
+                ),
             )
         )
 

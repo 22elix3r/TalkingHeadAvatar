@@ -14,7 +14,9 @@ from .contracts import (
     EYE_SIDES,
     OcularFrameRecord,
     REASON_ANCHOR_GEOMETRY_ERROR,
+    REASON_BROW_CHEEK_INTRUSION,
     REASON_CLOSURE_PHASE_MISMATCH,
+    REASON_EMPTY_MASK,
     REASON_EXPRESSION_MISMATCH,
     REASON_GAZE_MISMATCH,
     REASON_LIGHTING_MISMATCH,
@@ -23,6 +25,7 @@ from .contracts import (
     REASON_LOW_TARGET_CONFIDENCE,
     REASON_NO_VALID_DONORS,
     REASON_POSE_MISMATCH,
+    REASON_SEAM_PHOTOMETRIC_MISMATCH,
     REASON_TRAJECTORY_FRAGMENTED,
     REASON_UNTRUSTED_TARGET_GEOMETRY,
     RecoveryConfig,
@@ -32,10 +35,16 @@ from .contracts import (
 from .geometry import (
     BinocularAnchorFit,
     FrameGeometry,
+    RgbPatch,
     compute_ring_thumbnail_similarity,
     fit_donor_to_target_geometry,
 )
-from .trace import is_directed_closure_frame, is_expressive_closure_frame
+from .seam import PairSeamAssessment, SeamDiagnosticSample, evaluate_pair_seam
+from .trace import (
+    is_directed_closure_frame,
+    is_expressive_closure_frame,
+    is_protected_or_new_blink_frame,
+)
 
 
 @dataclass(frozen=True)
@@ -57,6 +66,7 @@ class DonorCandidate:
     iris_occluded: bool
     iris_texture_flicker: float
     sharpness_ratio: float
+    raw_aperture_norm: float | None = None
 
 
 @dataclass(frozen=True)
@@ -84,9 +94,16 @@ class PairMatchAssessment:
     canthus_residual_norm: float
     anchor_residual_px: float
     anchor_fit: BinocularAnchorFit | None = None
+    seam_left_mae_u8: float | None = None
+    seam_left_p95_u8: float | None = None
+    seam_right_mae_u8: float | None = None
+    seam_right_p95_u8: float | None = None
+    seam_max_mae_u8: float | None = None
+    seam_max_p95_u8: float | None = None
+    seam_worst_eye: str | None = None
 
     def to_summary_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "target_frame": self.target_frame,
             "donor_frame": self.donor_frame,
             "donor_role": self.donor_role,
@@ -106,6 +123,25 @@ class PairMatchAssessment:
             "canthus_residual_norm": round(float(self.canthus_residual_norm), 5),
             "anchor_residual_px": round(float(self.anchor_residual_px), 3),
         }
+        if self.seam_max_mae_u8 is not None:
+            out["seam_left_mae_u8"] = (
+                None if self.seam_left_mae_u8 is None else round(float(self.seam_left_mae_u8), 3)
+            )
+            out["seam_left_p95_u8"] = (
+                None if self.seam_left_p95_u8 is None else round(float(self.seam_left_p95_u8), 3)
+            )
+            out["seam_right_mae_u8"] = (
+                None if self.seam_right_mae_u8 is None else round(float(self.seam_right_mae_u8), 3)
+            )
+            out["seam_right_p95_u8"] = (
+                None if self.seam_right_p95_u8 is None else round(float(self.seam_right_p95_u8), 3)
+            )
+            out["seam_max_mae_u8"] = round(float(self.seam_max_mae_u8), 3)
+            out["seam_max_p95_u8"] = (
+                None if self.seam_max_p95_u8 is None else round(float(self.seam_max_p95_u8), 3)
+            )
+            out["seam_worst_eye"] = self.seam_worst_eye
+        return out
 
 
 @dataclass(frozen=True)
@@ -136,6 +172,14 @@ class StallPlan:
     max_closure_error: float = 0.0
     max_anchor_residual_px: float = 0.0
     exit_gaze_delta_deg: float | None = None
+    exit_closure_delta: float | None = None
+    exit_aperture_delta_norm: float | None = None
+    exit_velocity_mismatch: float | None = None
+    max_seam_ring_mae_u8: float = 0.0
+    max_seam_ring_p95_u8: float = 0.0
+    worst_seam_mae: SeamDiagnosticSample | None = None
+    worst_seam_p95: SeamDiagnosticSample | None = None
+    infeasible_seam_steps: tuple[dict[str, Any], ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -144,6 +188,7 @@ class StallPlan:
             "effective_span": [self.spec.effective_start, self.spec.effective_end],
             "pre_blink_open_frame": self.spec.pre_blink_open_frame,
             "post_stall_open_frame": self.spec.post_stall_open_frame,
+            "exit_return_frame": self.spec.exit_return_frame,
             "status": "accepted" if self.accepted else "refused",
             "refusal_reasons": list(self.refusal_reasons),
             "rejection_histogram": dict(self.rejection_histogram),
@@ -156,8 +201,30 @@ class StallPlan:
             "max_gaze_error_deg": round(float(self.max_gaze_error_deg), 3),
             "max_closure_error": round(float(self.max_closure_error), 4),
             "max_anchor_residual_px": round(float(self.max_anchor_residual_px), 3),
+            "max_seam_ring_mae_u8": round(float(self.max_seam_ring_mae_u8), 3),
+            "max_seam_ring_p95_u8": round(float(self.max_seam_ring_p95_u8), 3),
+            "worst_seam_mae": (
+                None if self.worst_seam_mae is None else self.worst_seam_mae.to_dict()
+            ),
+            "worst_seam_p95": (
+                None if self.worst_seam_p95 is None else self.worst_seam_p95.to_dict()
+            ),
+            "infeasible_seam_steps": list(self.infeasible_seam_steps),
             "exit_gaze_delta_deg": (
                 None if self.exit_gaze_delta_deg is None else round(float(self.exit_gaze_delta_deg), 3)
+            ),
+            "exit_closure_delta": (
+                None if self.exit_closure_delta is None else round(float(self.exit_closure_delta), 4)
+            ),
+            "exit_aperture_delta_norm": (
+                None
+                if self.exit_aperture_delta_norm is None
+                else round(float(self.exit_aperture_delta_norm), 4)
+            ),
+            "exit_velocity_mismatch": (
+                None
+                if self.exit_velocity_mismatch is None
+                else round(float(self.exit_velocity_mismatch), 4)
             ),
             "per_frame": [
                 {
@@ -168,6 +235,11 @@ class StallPlan:
                     "donor_frame": pf.donor.frame_index,
                     "donor_role": pf.donor.role,
                     "donor_raw_closure": round(float(pf.donor.raw_closure), 4),
+                    "donor_raw_aperture_norm": (
+                        None
+                        if pf.donor.raw_aperture_norm is None
+                        else round(float(pf.donor.raw_aperture_norm), 4)
+                    ),
                     "donor_observed_phase": pf.donor.observed_lid_phase,
                     "match": pf.match.to_summary_dict(),
                 }
@@ -296,6 +368,7 @@ def build_donor_pool(
                         iris_occluded=occluded,
                         iris_texture_flicker=rec.iris_texture_flicker,
                         sharpness_ratio=sharp_ratio,
+                        raw_aperture_norm=rec.raw_mean_aperture_norm,
                     )
                 )
                 stats["eligible_open_donors"] += 1
@@ -327,6 +400,7 @@ def build_donor_pool(
                 iris_occluded=occluded,
                 iris_texture_flicker=rec.iris_texture_flicker,
                 sharpness_ratio=sharp_ratio,
+                raw_aperture_norm=rec.raw_mean_aperture_norm,
             )
         )
         stats["eligible_transitional_donors"] += 1
@@ -720,12 +794,132 @@ def _transition_cost(
     )
 
 
+def _apply_seam_to_pair_assessment(
+    base: PairMatchAssessment,
+    seam: PairSeamAssessment,
+    cfg: RecoveryConfig,
+) -> PairMatchAssessment:
+    """Incorporate actual per-eye harmonized seam MAE/p95 & brow/cheek checks into pair score."""
+    el = seam.eyes.get("image_left")
+    er = seam.eyes.get("image_right")
+    seam_fields = {
+        "seam_left_mae_u8": None if el is None else el.seam_ring_mae_u8,
+        "seam_left_p95_u8": None if el is None else el.seam_ring_p95_u8,
+        "seam_right_mae_u8": None if er is None else er.seam_ring_mae_u8,
+        "seam_right_p95_u8": None if er is None else er.seam_ring_p95_u8,
+        "seam_max_mae_u8": seam.max_seam_ring_mae_u8,
+        "seam_max_p95_u8": seam.max_seam_ring_p95_u8,
+        "seam_worst_eye": seam.worst_eye,
+    }
+    if not seam.eligible:
+        return PairMatchAssessment(
+            target_frame=base.target_frame,
+            donor_frame=base.donor_frame,
+            donor_role=base.donor_role,
+            eligible=False,
+            rejection_reason=seam.rejection_reason or REASON_SEAM_PHOTOMETRIC_MISMATCH,
+            unary_cost=float("inf"),
+            confidence=0.0,
+            pose_weighted_deg=base.pose_weighted_deg,
+            pose_yaw_diff_deg=base.pose_yaw_diff_deg,
+            pose_pitch_diff_deg=base.pose_pitch_diff_deg,
+            pose_roll_diff_deg=base.pose_roll_diff_deg,
+            closure_error=base.closure_error,
+            gaze_error_deg=base.gaze_error_deg,
+            expression_error=base.expression_error,
+            lighting_lab_delta_e=base.lighting_lab_delta_e,
+            ring_luma_mae=base.ring_luma_mae,
+            ring_ncc_01=base.ring_ncc_01,
+            anchor_residual_norm=base.anchor_residual_norm,
+            canthus_residual_norm=base.canthus_residual_norm,
+            anchor_residual_px=base.anchor_residual_px,
+            anchor_fit=base.anchor_fit,
+            **seam_fields,
+        )
+
+    mae_ratio = seam.max_seam_ring_mae_u8 / max(1e-6, cfg.max_seam_ring_mae_u8)
+    p95_ratio = seam.max_seam_ring_p95_u8 / max(1e-6, cfg.max_seam_ring_p95_u8)
+    # Dimensionless ratio curve: gentle tie-breaker when clean (<45% of limit) so noise never
+    # fragments a clean 0-jump run, rising strongly when approaching the strict seam cliff.
+    mae_excess = max(0.0, mae_ratio - 0.45)
+    p95_excess = max(0.0, p95_ratio - 0.45)
+    seam_cost = (
+        cfg.weight_seam_mae * (0.20 * mae_ratio + 2.5 * mae_excess + 5.0 * (mae_excess**2))
+        + cfg.weight_seam_p95 * (0.20 * p95_ratio + 2.5 * p95_excess + 5.0 * (p95_excess**2))
+    )
+    s_seam = max(0.0, 1.0 - 0.5 * (mae_ratio + p95_ratio))
+    updated_conf = float(np.clip(0.88 * base.confidence + 0.12 * s_seam, 0.0, 1.0))
+
+    return PairMatchAssessment(
+        target_frame=base.target_frame,
+        donor_frame=base.donor_frame,
+        donor_role=base.donor_role,
+        eligible=True,
+        rejection_reason=None,
+        unary_cost=float(base.unary_cost + seam_cost),
+        confidence=updated_conf,
+        pose_weighted_deg=base.pose_weighted_deg,
+        pose_yaw_diff_deg=base.pose_yaw_diff_deg,
+        pose_pitch_diff_deg=base.pose_pitch_diff_deg,
+        pose_roll_diff_deg=base.pose_roll_diff_deg,
+        closure_error=base.closure_error,
+        gaze_error_deg=base.gaze_error_deg,
+        expression_error=base.expression_error,
+        lighting_lab_delta_e=base.lighting_lab_delta_e,
+        ring_luma_mae=base.ring_luma_mae,
+        ring_ncc_01=base.ring_ncc_01,
+        anchor_residual_norm=base.anchor_residual_norm,
+        canthus_residual_norm=base.canthus_residual_norm,
+        anchor_residual_px=base.anchor_residual_px,
+        anchor_fit=base.anchor_fit,
+        **seam_fields,
+    )
+
+
+def _rejected_excluded_pair(ti: int, donor: DonorCandidate) -> PairMatchAssessment:
+    return PairMatchAssessment(
+        target_frame=ti,
+        donor_frame=donor.frame_index,
+        donor_role=donor.role,
+        eligible=False,
+        rejection_reason=None,
+        unary_cost=float("inf"),
+        confidence=0.0,
+        pose_weighted_deg=0.0,
+        pose_yaw_diff_deg=0.0,
+        pose_pitch_diff_deg=0.0,
+        pose_roll_diff_deg=0.0,
+        closure_error=0.0,
+        gaze_error_deg=0.0,
+        expression_error=0.0,
+        lighting_lab_delta_e=0.0,
+        ring_luma_mae=0.0,
+        ring_ncc_01=1.0,
+        anchor_residual_norm=0.0,
+        canthus_residual_norm=0.0,
+        anchor_residual_px=0.0,
+        anchor_fit=None,
+    )
+
+
+def _violation_ratio(seam: PairSeamAssessment, cfg: RecoveryConfig) -> float:
+    return max(
+        seam.max_seam_ring_mae_u8 / max(1e-6, cfg.max_seam_ring_mae_u8),
+        seam.max_seam_ring_p95_u8 / max(1e-6, cfg.max_seam_ring_p95_u8),
+    )
+
+
 def plan_stall_trajectory(
     spec: StallSpanSpec,
     records: Sequence[OcularFrameRecord],
     geometries: Sequence[FrameGeometry],
     donors: Sequence[DonorCandidate],
     cfg: RecoveryConfig,
+    *,
+    target_rgb: Mapping[int, np.ndarray | RgbPatch] | None = None,
+    donor_rgb: Mapping[int, np.ndarray | RgbPatch] | None = None,
+    seam_cache: dict[tuple[int, int], PairSeamAssessment] | None = None,
+    excluded_pairs: set[tuple[int, int]] | None = None,
 ) -> StallPlan:
     """Solve smooth single-trajectory binocular donor plan for one stall span (fail-closed)."""
     n_steps = len(spec.frames)
@@ -756,13 +950,28 @@ def plan_stall_trajectory(
     assessments: list[list[PairMatchAssessment]] = []
     rej_hist: dict[str, int] = {}
     infeasible_steps: list[int] = []
+    infeasible_seam_entries: list[dict[str, Any]] = []
+    infeasible_worst_mae: SeamDiagnosticSample | None = None
+    infeasible_worst_p95: SeamDiagnosticSample | None = None
+
+    use_seam = (
+        cfg.seam_aware_donor_selection and target_rgb is not None and donor_rgb is not None
+    )
+    local_seam_cache = seam_cache if seam_cache is not None else {}
+    donor_id_to_idx = {d.frame_index: j for j, d in enumerate(donors)}
+    prev_shortlisted_donor_ids: set[int] = set()
 
     for k, tf in enumerate(spec.frames):
-        t_rec = records[tf.frame_index]
-        t_geom = geometries[tf.frame_index]
+        ti = tf.frame_index
+        t_rec = records[ti]
+        t_geom = geometries[ti]
         row: list[PairMatchAssessment] = []
-        any_ok = False
-        for d in donors:
+        base_eligible: list[int] = []
+
+        for j, d in enumerate(donors):
+            if excluded_pairs is not None and (ti, d.frame_index) in excluded_pairs:
+                row.append(_rejected_excluded_pair(ti, d))
+                continue
             a = assess_pair_match(
                 tf,
                 t_rec,
@@ -774,57 +983,232 @@ def plan_stall_trajectory(
             )
             row.append(a)
             if a.eligible:
-                any_ok = True
+                base_eligible.append(j)
             elif a.rejection_reason is not None:
                 rej_hist[a.rejection_reason] = rej_hist.get(a.rejection_reason, 0) + 1
+
+        step_rejected_seams: list[PairSeamAssessment] = []
+        if use_seam and base_eligible and ti in target_rgb:
+            # Select bounded shortlist while preserving contiguous forward runs
+            if len(base_eligible) <= cfg.seam_eval_max_per_frame:
+                shortlist = list(base_eligible)
+            else:
+                sorted_elig = sorted(base_eligible, key=lambda idx: row[idx].unary_cost)
+                chosen_set: list[int] = sorted_elig[: cfg.seam_eval_top_k_per_frame]
+                seen_j = set(chosen_set)
+                # Preserve contiguous +1/+2 forward continuations from previous step's shortlist
+                for prev_d_id in prev_shortlisted_donor_ids:
+                    for step_off in (1, 2):
+                        cand_j = donor_id_to_idx.get(prev_d_id + step_off)
+                        if (
+                            cand_j is not None
+                            and cand_j not in seen_j
+                            and row[cand_j].eligible
+                            and len(chosen_set) < cfg.seam_eval_max_per_frame
+                        ):
+                            chosen_set.append(cand_j)
+                            seen_j.add(cand_j)
+                shortlist = chosen_set
+                for j_el in base_eligible:
+                    if j_el not in seen_j:
+                        row[j_el] = _rejected_excluded_pair(ti, donors[j_el])
+
+            prev_shortlisted_donor_ids = set()
+            t_img = target_rgb[ti]
+            for j in shortlist:
+                di = donors[j].frame_index
+                if di not in donor_rgb:
+                    continue
+                cache_key = (ti, di)
+                seam_res = local_seam_cache.get(cache_key)
+                if seam_res is None:
+                    a_base = row[j]
+                    assert a_base.anchor_fit is not None
+                    seam_res = evaluate_pair_seam(
+                        ti,
+                        di,
+                        donor_rgb[di],
+                        t_img,
+                        geometries[di],
+                        t_geom,
+                        a_base.anchor_fit,
+                        cfg,
+                    )
+                    local_seam_cache[cache_key] = seam_res
+                updated = _apply_seam_to_pair_assessment(row[j], seam_res, cfg)
+                row[j] = updated
+                if updated.eligible:
+                    prev_shortlisted_donor_ids.add(di)
+                else:
+                    if updated.rejection_reason is not None:
+                        rej_hist[updated.rejection_reason] = (
+                            rej_hist.get(updated.rejection_reason, 0) + 1
+                        )
+                    step_rejected_seams.append(seam_res)
+        else:
+            prev_shortlisted_donor_ids = {donors[j].frame_index for j in base_eligible}
+
+        any_ok = any(a.eligible for a in row)
         assessments.append(row)
         if not any_ok:
             infeasible_steps.append(k)
+            if step_rejected_seams:
+                # Record best-achievable (smallest-violation) donor seam error for diagnostics
+                best_rej = min(step_rejected_seams, key=lambda s: _violation_ratio(s, cfg))
+                infeasible_seam_entries.append(
+                    {
+                        "frame_index": ti,
+                        "best_donor_frame": best_rej.donor_frame,
+                        "rejection_reason": best_rej.rejection_reason,
+                        "worst_eye": best_rej.worst_eye,
+                        "seam_ring_mae_u8": round(float(best_rej.max_seam_ring_mae_u8), 3),
+                        "seam_ring_p95_u8": round(float(best_rej.max_seam_ring_p95_u8), 3),
+                        "evaluated_donors": len(step_rejected_seams),
+                    }
+                )
+                if best_rej.worst_mae_sample is not None and (
+                    infeasible_worst_mae is None
+                    or best_rej.worst_mae_sample.seam_ring_mae_u8
+                    > infeasible_worst_mae.seam_ring_mae_u8
+                ):
+                    infeasible_worst_mae = best_rej.worst_mae_sample
+                if best_rej.worst_p95_sample is not None and (
+                    infeasible_worst_p95 is None
+                    or best_rej.worst_p95_sample.seam_ring_p95_u8
+                    > infeasible_worst_p95.seam_ring_p95_u8
+                ):
+                    infeasible_worst_p95 = best_rej.worst_p95_sample
 
     if infeasible_steps:
         dominant = sorted(rej_hist.items(), key=lambda kv: (-kv[1], kv[0]))
         reasons = [REASON_NO_VALID_DONORS]
-        if dominant:
+        # Surface explicit seam or brow/cheek refusal if seam evaluation eliminated candidates
+        seam_reasons_present = [
+            e["rejection_reason"]
+            for e in infeasible_seam_entries
+            if e.get("rejection_reason") in (REASON_SEAM_PHOTOMETRIC_MISMATCH, REASON_BROW_CHEEK_INTRUSION, REASON_EMPTY_MASK)
+        ]
+        if seam_reasons_present:
+            reasons.extend(seam_reasons_present)
+        elif dominant:
             reasons.append(dominant[0][0])
         return StallPlan(
             spec=spec,
             accepted=False,
             refusal_reasons=tuple(dict.fromkeys(reasons)),
             rejection_histogram=rej_hist,
+            max_seam_ring_mae_u8=(
+                0.0 if infeasible_worst_mae is None else infeasible_worst_mae.seam_ring_mae_u8
+            ),
+            max_seam_ring_p95_u8=(
+                0.0 if infeasible_worst_p95 is None else infeasible_worst_p95.seam_ring_p95_u8
+            ),
+            worst_seam_mae=infeasible_worst_mae,
+            worst_seam_p95=infeasible_worst_p95,
+            infeasible_seam_steps=tuple(infeasible_seam_entries),
         )
 
-    # Exit boundary reference (first clean open frame after stall) for seamless return to source
-    exit_rec = (
-        records[spec.post_stall_open_frame] if spec.post_stall_open_frame is not None else None
+    # Exit boundary reference (first stable naturally reopened return frame) for seamless return
+    exit_idx = (
+        spec.exit_return_frame
+        if spec.exit_return_frame is not None
+        else spec.post_stall_open_frame
     )
-    exit_geom = (
-        geometries[spec.post_stall_open_frame] if spec.post_stall_open_frame is not None else None
+    exit_rec = records[exit_idx] if exit_idx is not None else None
+    exit_geom = geometries[exit_idx] if exit_idx is not None else None
+    next_exit_rec = (
+        records[exit_idx + 1]
+        if (
+            exit_idx is not None
+            and exit_idx + 1 < len(records)
+            and not is_protected_or_new_blink_frame(records[exit_idx + 1], cfg)
+        )
+        else None
     )
 
-    def _exit_boundary_cost(d: DonorCandidate) -> tuple[float, float | None]:
+    def _exit_boundary_cost(
+        prev_d: DonorCandidate,
+        cur_d: DonorCandidate,
+    ) -> tuple[float, float | None, float | None, float | None, float | None]:
         if exit_rec is None or exit_geom is None:
-            return 0.0, None
+            return 0.0, None, None, None, None
         g_delta = math.hypot(
-            d.gaze_yaw_deg - math.degrees(exit_rec.cor_version_yaw_rad),
-            d.gaze_pitch_deg - math.degrees(exit_rec.cor_version_pitch_rad),
+            cur_d.gaze_yaw_deg - math.degrees(exit_rec.cor_version_yaw_rad),
+            cur_d.gaze_pitch_deg - math.degrees(exit_rec.cor_version_pitch_rad),
         )
         lab_delta = 0.0
-        dg = geometries[d.frame_index]
+        dg = geometries[cur_d.frame_index]
         if dg.lighting is not None and exit_geom.lighting is not None:
             lab_delta = _delta_e_lab(dg.lighting.mean_ring_lab, exit_geom.lighting.mean_ring_lab)
-        return cfg.weight_exit_continuity * (0.45 * g_delta + 0.08 * lab_delta), g_delta
+        cost = cfg.weight_exit_continuity * (0.45 * g_delta + 0.08 * lab_delta)
 
-    # Viterbi DP over (k, j)
+        cl_delta: float | None = None
+        ap_delta_norm: float | None = None
+        vel_mismatch: float | None = None
+
+        if exit_rec.raw_mean_closure is not None:
+            exit_cl = float(exit_rec.raw_mean_closure)
+            cl_delta = exit_cl - cur_d.raw_closure
+            # Asymmetric penalty: positive cl_delta means donor is MORE open than return frame -> secondary dip!
+            cl_pos_cost = abs(cl_delta) + 1.5 * max(0.0, cl_delta)
+            cost += cfg.weight_exit_closure * cl_pos_cost
+
+            v_in_cl = cur_d.raw_closure - prev_d.raw_closure
+            v_handoff_cl = exit_cl - cur_d.raw_closure
+            v_out_cl = (
+                float(next_exit_rec.raw_mean_closure) - exit_cl
+                if (next_exit_rec is not None and next_exit_rec.raw_mean_closure is not None)
+                else 0.0
+            )
+            vel_cl_err = abs(v_handoff_cl - v_in_cl) + abs(v_out_cl - v_handoff_cl)
+            vel_ap_err = 0.0
+
+            if exit_rec.raw_mean_aperture_norm is not None and cur_d.raw_aperture_norm is not None:
+                exit_ap = float(exit_rec.raw_mean_aperture_norm)
+                ap_scale = max(exit_ap, 0.05)
+                ap_delta_norm = (exit_ap - cur_d.raw_aperture_norm) / ap_scale
+                # Negative ap_delta_norm means donor aperture is WIDER than return frame -> secondary dip!
+                ap_pos_cost = abs(ap_delta_norm) + 1.5 * max(0.0, -ap_delta_norm)
+                cost += cfg.weight_exit_aperture * ap_pos_cost
+
+                if prev_d.raw_aperture_norm is not None:
+                    v_in_ap = (cur_d.raw_aperture_norm - prev_d.raw_aperture_norm) / ap_scale
+                    v_handoff_ap = (exit_ap - cur_d.raw_aperture_norm) / ap_scale
+                    v_out_ap = (
+                        (float(next_exit_rec.raw_mean_aperture_norm) - exit_ap) / ap_scale
+                        if (
+                            next_exit_rec is not None
+                            and next_exit_rec.raw_mean_aperture_norm is not None
+                        )
+                        else 0.0
+                    )
+                    vel_ap_err = 0.5 * (
+                        abs(v_handoff_ap - v_in_ap) + abs(v_out_ap - v_handoff_ap)
+                    )
+
+            vel_mismatch = vel_cl_err + vel_ap_err
+            cost += cfg.weight_exit_velocity * vel_mismatch
+
+        return cost, g_delta, cl_delta, ap_delta_norm, vel_mismatch
+
+    # Viterbi DP over (k, j) with exact exit aperture & velocity continuity folded into k == n_steps - 1
     dp = np.full((n_steps, n_donors), np.inf, dtype=np.float64)
     back = np.full((n_steps, n_donors), -1, dtype=np.int32)
+    exit_metrics_by_last: dict[int, tuple[float | None, float | None, float | None, float | None]] = {}
 
     for j in range(n_donors):
         if assessments[0][j].eligible:
-            dp[0, j] = assessments[0][j].unary_cost
+            if n_steps == 1:
+                ec, eg, ecl, eap, evel = _exit_boundary_cost(donors[j], donors[j])
+                dp[0, j] = assessments[0][j].unary_cost + ec
+                exit_metrics_by_last[j] = (eg, ecl, eap, evel)
+            else:
+                dp[0, j] = assessments[0][j].unary_cost
 
     for k in range(1, n_steps):
         prev_tf = spec.frames[k - 1]
         cur_tf = spec.frames[k]
+        is_last = k == n_steps - 1
         valid_prev = [p for p in range(n_donors) if math.isfinite(dp[k - 1, p])]
         if not valid_prev:
             break
@@ -836,6 +1220,12 @@ def plan_stall_trajectory(
             cur_dg = geometries[cur_d.frame_index]
             best_val = float("inf")
             best_p = -1
+            best_exit_m: tuple[float | None, float | None, float | None, float | None] = (
+                None,
+                None,
+                None,
+                None,
+            )
             for p in valid_prev:
                 prev_d = donors[p]
                 tc = _transition_cost(
@@ -850,25 +1240,28 @@ def plan_stall_trajectory(
                 if not math.isfinite(tc):
                     continue
                 cand_val = float(dp[k - 1, p]) + tc + a_cur.unary_cost
-                if cand_val < best_val:
+                if is_last:
+                    ec, eg, ecl, eap, evel = _exit_boundary_cost(prev_d, cur_d)
+                    cand_val += ec
+                    if cand_val < best_val:
+                        best_val = cand_val
+                        best_p = p
+                        best_exit_m = (eg, ecl, eap, evel)
+                elif cand_val < best_val:
                     best_val = cand_val
                     best_p = p
             dp[k, j] = best_val
             back[k, j] = best_p
+            if is_last and best_p >= 0:
+                exit_metrics_by_last[j] = best_exit_m
 
-    # Pick minimum-cost terminal state including exit boundary continuity
+    # Pick minimum-cost terminal state (exit boundary cost already included!)
     best_last_j = -1
     best_total = float("inf")
-    best_exit_gaze: float | None = None
     for j in range(n_donors):
-        if not math.isfinite(dp[n_steps - 1, j]):
-            continue
-        ec, eg = _exit_boundary_cost(donors[j])
-        tot = float(dp[n_steps - 1, j]) + ec
-        if tot < best_total:
-            best_total = tot
+        if math.isfinite(dp[n_steps - 1, j]) and float(dp[n_steps - 1, j]) < best_total:
+            best_total = float(dp[n_steps - 1, j])
             best_last_j = j
-            best_exit_gaze = eg
 
     if best_last_j < 0 or not math.isfinite(best_total):
         return StallPlan(
@@ -878,6 +1271,10 @@ def plan_stall_trajectory(
             rejection_histogram=rej_hist,
         )
 
+    best_exit_gaze, best_exit_cl, best_exit_ap, best_exit_vel = exit_metrics_by_last.get(
+        best_last_j, (None, None, None, None)
+    )
+
     # Backtrack optimal smooth trajectory
     chosen_idx = [0] * n_steps
     chosen_idx[n_steps - 1] = best_last_j
@@ -885,14 +1282,30 @@ def plan_stall_trajectory(
         chosen_idx[k - 1] = int(back[k, chosen_idx[k]])
 
     planned_frames: list[PlannedStallFrame] = []
+    plan_max_mae = 0.0
+    plan_max_p95 = 0.0
+    plan_worst_mae: SeamDiagnosticSample | None = None
+    plan_worst_p95: SeamDiagnosticSample | None = None
+
     for k, j in enumerate(chosen_idx):
-        planned_frames.append(
-            PlannedStallFrame(
-                target_spec=spec.frames[k],
-                donor=donors[j],
-                match=assessments[k][j],
-            )
+        pf = PlannedStallFrame(
+            target_spec=spec.frames[k],
+            donor=donors[j],
+            match=assessments[k][j],
         )
+        planned_frames.append(pf)
+        s_cached = local_seam_cache.get((pf.target_spec.frame_index, pf.donor.frame_index))
+        if s_cached is not None:
+            if s_cached.worst_mae_sample is not None and (
+                plan_worst_mae is None or s_cached.max_seam_ring_mae_u8 > plan_max_mae
+            ):
+                plan_max_mae = s_cached.max_seam_ring_mae_u8
+                plan_worst_mae = s_cached.worst_mae_sample
+            if s_cached.worst_p95_sample is not None and (
+                plan_worst_p95 is None or s_cached.max_seam_ring_p95_u8 > plan_max_p95
+            ):
+                plan_max_p95 = s_cached.max_seam_ring_p95_u8
+                plan_worst_p95 = s_cached.worst_p95_sample
 
     donor_ids = tuple(pf.donor.frame_index for pf in planned_frames)
     segments, num_jumps = _donor_segments_and_jumps(donor_ids)
@@ -929,6 +1342,13 @@ def plan_stall_trajectory(
         max_closure_error=max_cl,
         max_anchor_residual_px=max_anc_px,
         exit_gaze_delta_deg=best_exit_gaze,
+        exit_closure_delta=best_exit_cl,
+        exit_aperture_delta_norm=best_exit_ap,
+        exit_velocity_mismatch=best_exit_vel,
+        max_seam_ring_mae_u8=plan_max_mae,
+        max_seam_ring_p95_u8=plan_max_p95,
+        worst_seam_mae=plan_worst_mae,
+        worst_seam_p95=plan_worst_p95,
     )
 
 
@@ -937,8 +1357,22 @@ def plan_all_stalls(
     geometries: Sequence[FrameGeometry],
     stall_spans: Sequence[StallSpanSpec],
     cfg: RecoveryConfig,
+    *,
+    target_rgb: Mapping[int, np.ndarray | RgbPatch] | None = None,
+    donor_rgb: Mapping[int, np.ndarray | RgbPatch] | None = None,
 ) -> tuple[list[StallPlan], list[DonorCandidate], dict[str, int]]:
     """Build donor pool once and solve fail-closed smooth trajectories for every detected stall."""
     donors, pool_stats = build_donor_pool(records, geometries, stall_spans, cfg)
-    plans = [plan_stall_trajectory(sp, records, geometries, donors, cfg) for sp in stall_spans]
+    plans = [
+        plan_stall_trajectory(
+            sp,
+            records,
+            geometries,
+            donors,
+            cfg,
+            target_rgb=target_rgb,
+            donor_rgb=donor_rgb,
+        )
+        for sp in stall_spans
+    ]
     return plans, donors, pool_stats

@@ -31,9 +31,19 @@ RING_THUMB_H: int = 24
 RING_THUMB_W: int = 64
 
 
+_SRGB_U8_TO_LINEAR_LUT: np.ndarray = (
+    lambda s: np.where(s <= 0.04045, s / 12.92, np.power((s + 0.055) / 1.055, 2.4)).astype(
+        np.float32
+    )
+)(np.arange(256, dtype=np.float32) * (1.0 / 255.0))
+
+
 def srgb_u8_to_linear(rgb_u8: np.ndarray) -> np.ndarray:
     """Convert uint8 sRGB image to float32 linear light [0, 1] via IEC 61966-2-1."""
-    s = np.asarray(rgb_u8, dtype=np.float32) * (1.0 / 255.0)
+    arr = np.asarray(rgb_u8)
+    if arr.dtype == np.uint8:
+        return _SRGB_U8_TO_LINEAR_LUT[arr]
+    s = arr.astype(np.float32) * (1.0 / 255.0)
     return np.where(s <= 0.04045, s / 12.92, np.power((s + 0.055) / 1.055, 2.4)).astype(
         np.float32
     )
@@ -187,6 +197,89 @@ class BinocularAnchorFit:
 
 
 @dataclass(frozen=True)
+class RgbPatch:
+    """Cropped RGB24 image patch anchored at integer top-left coordinates (x0, y0) in full frame."""
+
+    x0: int
+    y0: int
+    rgb_u8: np.ndarray  # (H_patch, W_patch, 3) uint8
+    full_width: int
+    full_height: int
+
+    @property
+    def x1(self) -> int:
+        return self.x0 + int(self.rgb_u8.shape[1])
+
+    @property
+    def y1(self) -> int:
+        return self.y0 + int(self.rgb_u8.shape[0])
+
+    def slice_roi_u8(self, rx0: int, ry0: int, rx1: int, ry1: int) -> np.ndarray:
+        """Return exact uint8 ROI [ry0:ry1, rx0:rx1] in full-image coordinates."""
+        if rx0 >= self.x0 and ry0 >= self.y0 and rx1 <= self.x1 and ry1 <= self.y1:
+            return self.rgb_u8[ry0 - self.y0 : ry1 - self.y0, rx0 - self.x0 : rx1 - self.x0]
+        # Safe replicate fallback only if an extreme ROI extends past patch bounds
+        h_roi = max(1, ry1 - ry0)
+        w_roi = max(1, rx1 - rx0)
+        yy = np.clip(np.arange(ry0, ry1) - self.y0, 0, self.rgb_u8.shape[0] - 1)
+        xx = np.clip(np.arange(rx0, rx1) - self.x0, 0, self.rgb_u8.shape[1] - 1)
+        return self.rgb_u8[np.ix_(yy, xx)].reshape((h_roi, w_roi, 3))
+
+
+def as_rgb_patch(img_or_patch: np.ndarray | RgbPatch) -> RgbPatch:
+    """Normalize a full RGB frame ndarray or an existing RgbPatch into an RgbPatch."""
+    if isinstance(img_or_patch, RgbPatch):
+        return img_or_patch
+    arr = np.asarray(img_or_patch, dtype=np.uint8)
+    return RgbPatch(
+        x0=0,
+        y0=0,
+        rgb_u8=arr,
+        full_width=int(arr.shape[1]),
+        full_height=int(arr.shape[0]),
+    )
+
+
+def extract_periocular_patch(
+    rgb_u8: np.ndarray,
+    geom: FrameGeometry,
+) -> RgbPatch | None:
+    """Extract a lightweight periocular RGB crop wide enough for bit-exact eye warping & seam fits."""
+    if not geom.trusted or geom.eyes is None:
+        return None
+    h, w = int(rgb_u8.shape[0]), int(rgb_u8.shape[1])
+    el = geom.eyes["image_left"]
+    er = geom.eyes["image_right"]
+    pts = np.vstack(
+        [
+            el.upper_lid_xy,
+            el.lower_lid_xy,
+            er.upper_lid_xy,
+            er.lower_lid_xy,
+            el.brow_upper_xy,
+            er.brow_upper_xy,
+            el.cheek_anchor_xy[None, :],
+            er.cheek_anchor_xy[None, :],
+        ]
+    )
+    # Generous padding (~1.95x eye width) ensures warped donor ROIs stay strictly inside the crop
+    pad = max(32, int(math.ceil(0.65 * geom.outer_canthus_span_px)))
+    x0 = max(0, int(math.floor(float(np.min(pts[:, 0])))) - pad)
+    y0 = max(0, int(math.floor(float(np.min(pts[:, 1])))) - pad)
+    x1 = min(w, int(math.ceil(float(np.max(pts[:, 0])))) + pad + 1)
+    y1 = min(h, int(math.ceil(float(np.max(pts[:, 1])))) + pad + 1)
+    if x1 <= x0 + 4 or y1 <= y0 + 4:
+        return None
+    return RgbPatch(
+        x0=x0,
+        y0=y0,
+        rgb_u8=np.ascontiguousarray(rgb_u8[y0:y1, x0:x1], dtype=np.uint8),
+        full_width=w,
+        full_height=h,
+    )
+
+
+@dataclass(frozen=True)
 class EyePeriocularMasks:
     """Strictly brow/cheek-protected periocular masks in integer ROI coordinates."""
 
@@ -199,8 +292,9 @@ class EyePeriocularMasks:
     cheek_zone_mask: np.ndarray  # bool (H_roi, W_roi)
     safe_orbital_mask: np.ndarray  # bool (H_roi, W_roi)
     donor_aperture_mask: np.ndarray  # bool (H_roi, W_roi)
+    target_aperture_mask: np.ndarray  # bool (H_roi, W_roi)
     target_closed_lid_mask: np.ndarray  # bool (H_roi, W_roi)
-    core_mask: np.ndarray  # bool (H_roi, W_roi) where alpha == 1.0 (anti-ghost lock)
+    core_mask: np.ndarray  # bool (H_roi, W_roi) where alpha == 1.0 (anti-ghost / anti-double-iris lock)
     outer_mask: np.ndarray  # bool (H_roi, W_roi) full support where alpha > 0
     ring_mask: np.ndarray  # bool (H_roi, W_roi) surrounding stable skin for photometric fit
     alpha: np.ndarray  # float32 (H_roi, W_roi) in [0, 1], 0 strictly outside outer_mask
@@ -900,6 +994,8 @@ def build_eye_periocular_masks(
     target_geom: FrameGeometry,
     eye_affine_2x3: np.ndarray,
     cfg: RecoveryConfig,
+    *,
+    compute_alpha: bool = True,
 ) -> EyePeriocularMasks:
     """Build strictly brow-, cheek-, and midline-protected periocular masks for one eye.
 
@@ -1035,7 +1131,8 @@ def build_eye_periocular_masks(
 
     donor_ap_mask = _fill_poly(d_ap_poly)
     donor_env_mask = _fill_poly(donor_env_poly)
-    t_lid_raw = _fill_poly(t_lid_poly).astype(np.uint8) * 255
+    target_ap_mask = _fill_poly(t_lid_poly)
+    t_lid_raw = target_ap_mask.astype(np.uint8) * 255
     # Also draw target lid midline polyline explicitly so zero-aperture closed slits rasterize solidly
     t_mid_pts = np.rint(
         0.5 * (te.upper_lid_xy + te.lower_lid_xy) - np.array([x0, y0], dtype=np.float64)
@@ -1054,8 +1151,8 @@ def build_eye_periocular_masks(
         ap_safe_frac = 1.0
     intrusion = ap_safe_frac < cfg.min_aperture_inside_safe_fraction
 
-    # Core mask: 100% donor (zero ghosting over lashes, iris, sclera, or closed target seam)
-    core_mask = (donor_env_mask | t_closed_mask) & safe_orbital
+    # Core mask: 100% donor (zero ghosting over lashes, iris, sclera, closed seam, or settling target iris)
+    core_mask = (donor_env_mask | t_closed_mask | target_ap_mask) & safe_orbital
 
     # Outer feathered mask: expand core strictly inside safe_orbital
     feather_r = max(3, int(round(0.14 * eye_w)))
@@ -1065,7 +1162,7 @@ def build_eye_periocular_masks(
 
     # Smooth C2 distance-transform feather: 1.0 on core_mask, 0.0 outside outer_mask
     alpha = np.zeros((h_roi, w_roi), dtype=np.float32)
-    if np.any(core_mask) and np.any(outer_mask):
+    if compute_alpha and np.any(core_mask) and np.any(outer_mask):
         dist_from_core = cv2.distanceTransform(
             (~core_mask).astype(np.uint8), cv2.DIST_L2, 5
         )
@@ -1078,6 +1175,8 @@ def build_eye_periocular_masks(
             denom = np.maximum(dist_from_core[band] + dist_to_outer[band], 1e-5)
             t = np.clip(dist_to_outer[band] / denom, 0.0, 1.0)
             alpha[band] = (t * t * (3.0 - 2.0 * t)).astype(np.float32)
+    elif np.any(core_mask):
+        alpha[core_mask] = 1.0
     # Enforce hard zero outside outer_mask and inside brow/cheek zones
     alpha[~outer_mask] = 0.0
     alpha[brow_zone] = 0.0
@@ -1103,6 +1202,7 @@ def build_eye_periocular_masks(
         cheek_zone_mask=cheek_zone,
         safe_orbital_mask=safe_orbital,
         donor_aperture_mask=donor_ap_mask,
+        target_aperture_mask=target_ap_mask,
         target_closed_lid_mask=t_closed_mask,
         core_mask=core_mask,
         outer_mask=outer_mask,
