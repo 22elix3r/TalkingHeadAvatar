@@ -99,9 +99,101 @@ def _validate_device_spec(device: str) -> str:
         return dev
     if dev.startswith("cuda:"):
         idx_str = dev.split(":", 1)[1]
-        if idx_str.isdigit():
-            return dev
-    raise ValueError(f"Unsupported device specification {device!r}; expected 'cpu', 'cuda', or 'cuda:<index>'")
+        if idx_str.isascii() and idx_str.isdigit():
+            return f"cuda:{int(idx_str)}"
+    raise ValueError(
+        f"Unsupported device specification {device!r}; expected 'cpu', 'cuda', or 'cuda:<index>'"
+    )
+
+
+def resolve_torch_device(device_spec: str, torch_mod: Any) -> Any:
+    """Resolve a validated device specification once at startup into a concrete `torch.device`.
+
+    - `"cpu"` returns `torch.device("cpu")` without touching `torch.cuda`.
+    - `"cuda"` resolves once from `torch.cuda.current_device()` after verifying CUDA
+      availability and index bounds against `torch.cuda.device_count()`, returning an explicit
+      indexed `torch.device(f"cuda:{idx}")` so `torch.cuda.set_device(...)` and per-device CUDA
+      calls always receive a concrete index (required in PyTorch 2.10+).
+    - `"cuda:<index>"` preserves the explicit device index after validating CUDA availability
+      and bounds without querying `torch.cuda.current_device()`.
+    """
+    req_dev = _validate_device_spec(device_spec)
+    if req_dev == "cpu":
+        cpu_device = torch_mod.device("cpu")
+        if getattr(cpu_device, "type", None) != "cpu":
+            raise AssetValidationError(
+                f"Expected CPU torch.device for {req_dev!r}, got {cpu_device!r}."
+            )
+        return cpu_device
+
+    cuda = getattr(torch_mod, "cuda", None)
+    if cuda is None:
+        raise AssetValidationError(
+            f"Requested device {req_dev!r}, but torch.cuda is unavailable. "
+            "Verify NVIDIA driver/CUDA access or pass device='cpu' explicitly."
+        )
+    try:
+        cuda_available = bool(cuda.is_available())
+    except Exception as exc:
+        raise AssetValidationError(
+            f"Failed to query torch.cuda.is_available() for {req_dev!r}: {exc}"
+        ) from exc
+    if not cuda_available:
+        raise AssetValidationError(
+            f"Requested device {req_dev!r}, but torch.cuda.is_available() is False. "
+            "Verify NVIDIA driver/CUDA access or pass device='cpu' explicitly."
+        )
+
+    try:
+        raw_count = cuda.device_count()
+    except Exception as exc:
+        raise AssetValidationError(
+            f"Failed to query visible CUDA device count for {req_dev!r}: {exc}"
+        ) from exc
+    if not is_exact_int(raw_count) or raw_count <= 0:
+        raise AssetValidationError(
+            f"Requested device {req_dev!r}, but torch.cuda.device_count() reported "
+            f"{raw_count!r} visible CUDA device(s)."
+        )
+    dev_count = int(raw_count)
+
+    if req_dev == "cuda":
+        try:
+            raw_idx = cuda.current_device()
+        except Exception as exc:
+            raise AssetValidationError(
+                f"Failed to resolve current visible CUDA device for {req_dev!r}: {exc}. "
+                f"Pass an explicit indexed device such as {ENV_DEVICE}=cuda:0."
+            ) from exc
+        if not is_exact_int(raw_idx):
+            raise AssetValidationError(
+                f"torch.cuda.current_device() returned non-integer device index {raw_idx!r}."
+            )
+        dev_idx = int(raw_idx)
+        if dev_idx < 0 or dev_idx >= dev_count:
+            raise AssetValidationError(
+                f"Current CUDA device index {dev_idx} is out of range for {dev_count} "
+                f"visible CUDA device(s) (expected 0..{dev_count - 1})."
+            )
+    else:
+        dev_idx = int(req_dev.split(":", 1)[1])
+        if dev_idx < 0 or dev_idx >= dev_count:
+            raise AssetValidationError(
+                f"Requested CUDA device index {dev_idx}, but only {dev_count} "
+                f"visible CUDA device(s) available (valid indices: 0..{dev_count - 1})."
+            )
+
+    concrete_device = torch_mod.device(f"cuda:{dev_idx}")
+    concrete_idx = getattr(concrete_device, "index", None)
+    if (
+        getattr(concrete_device, "type", None) != "cuda"
+        or not is_exact_int(concrete_idx)
+        or int(concrete_idx) != dev_idx
+    ):
+        raise AssetValidationError(
+            f"Resolved CUDA device {concrete_device!r} did not preserve concrete index {dev_idx}."
+        )
+    return concrete_device
 
 
 def _resolve_path(path: Path, repo_root: Path) -> Path:
@@ -425,17 +517,20 @@ class LivePortraitBackend:
     """Persistent real R1 LivePortrait + WholeShotCompositor backend for banana01.
 
     Lifecycle:
-      - `start()`: validates manifest/weights/portrait/calibration hashes, loads weights and
-        static 720p character assets ONCE, caches canonical LivePortrait appearance features
-        F(s) and keypoints M(s) ONCE, initializes WholeShotCompositor (CUDA when on CUDA)
-        with the whole-head rotation_final blend, runs static-shape warmup frames, and resets
-        compositor torso dynamics to neutral before returning.
-      - `render_frame()`: renders one 512² face region on the rotating 3-surface GPU ring,
-        composites the full 1280×720 room/torso/breathing shot in linear light with zero
-        per-frame disk I/O, and preserves continuous lagged shoulder dynamics across
-        epoch-local `pts` resets.
-      - `close()`: synchronizes CUDA (when active), releases tensors/models/caches, and calls
-        `torch.cuda.empty_cache()` idempotently.
+      - `start()`: validates manifest/weights/portrait/calibration hashes, resolves the
+        configured device once into a concrete `torch.device` (unindexed `"cuda"` resolves
+        from `torch.cuda.current_device()` to `cuda:<index>`; explicit `"cuda:<index>"` and
+        `"cpu"` are preserved), loads weights and static 720p character assets ONCE, caches
+        canonical LivePortrait appearance features F(s) and keypoints M(s) ONCE, initializes
+        WholeShotCompositor (CUDA when on CUDA) with the whole-head rotation_final blend,
+        runs static-shape warmup frames, and resets compositor torso dynamics to neutral
+        before returning.
+      - `render_frame()`: binds the concrete startup CUDA device (when on CUDA), renders one
+        512² face region on the rotating 3-surface GPU ring, composites the full 1280×720
+        room/torso/breathing shot in linear light with zero per-frame disk I/O, and preserves
+        continuous lagged shoulder dynamics across epoch-local `pts` resets.
+      - `close()`: binds and synchronizes the concrete startup CUDA device (when active),
+        releases tensors/models/caches, and calls `torch.cuda.empty_cache()` idempotently.
     """
 
     def __init__(self, config: LivePortraitConfig | None = None) -> None:
@@ -479,21 +574,7 @@ class LivePortraitBackend:
                 f"Failed to import R1 LivePortrait/compositor runtime dependencies: {exc}"
             ) from exc
 
-        req_dev = self.config.device
-        if req_dev.startswith("cuda"):
-            if not torch.cuda.is_available():
-                raise AssetValidationError(
-                    f"Requested device {req_dev!r}, but torch.cuda.is_available() is False. "
-                    "Verify NVIDIA driver/CUDA access or pass device='cpu' explicitly."
-                )
-            if ":" in req_dev:
-                dev_idx = int(req_dev.split(":", 1)[1])
-                dev_count = int(torch.cuda.device_count())
-                if dev_idx >= dev_count:
-                    raise AssetValidationError(
-                        f"Requested CUDA device index {dev_idx}, but only {dev_count} device(s) visible."
-                    )
-        torch_device = torch.device(req_dev)
+        torch_device = resolve_torch_device(self.config.device, torch)
 
         if torch_device.type == "cuda":
             torch.cuda.set_device(torch_device)
@@ -503,6 +584,11 @@ class LivePortraitBackend:
             torch.cuda.reset_peak_memory_stats(torch_device)
 
         t_load0 = time.perf_counter()
+        src_pack: Any = None
+        bundle: Any = None
+        lp_renderer: Any = None
+        compositor: Any = None
+        cache: Any = None
         try:
             src_pack = load_vetted_character_pack(assets.manifest, self.config.repo_root)
             bundle = load_liveportrait_human_bundle(
@@ -559,9 +645,15 @@ class LivePortraitBackend:
                 torch.cuda.synchronize(torch_device)
             warmup_elapsed_ms = (time.perf_counter() - t_warm0) * 1000.0
         except Exception:
-            # Ensure partial GPU allocations are released if startup fails mid-way.
+            # Release local refs first, then synchronize and empty cache on the concrete CUDA device.
+            lp_renderer = None
+            compositor = None
+            bundle = None
+            cache = None
+            src_pack = None
             if torch_device.type == "cuda":
                 try:
+                    torch.cuda.set_device(torch_device)
                     torch.cuda.synchronize(torch_device)
                     torch.cuda.empty_cache()
                 except Exception:
@@ -586,6 +678,8 @@ class LivePortraitBackend:
             manifest_path=str(assets.manifest_path),
             calibration_path=str(assets.calibration_path),
             details={
+                "requested_device": self.config.device,
+                "resolved_device": str(torch_device),
                 "use_fp16": bool(lp_renderer.use_fp16),
                 "use_stitching": bool(self.config.use_stitching),
                 "surface_ring_size": int(self.config.surface_ring_size),
@@ -700,5 +794,6 @@ __all__ = [
     "LivePortraitConfig",
     "ValidatedLivePortraitAssets",
     "resolve_calibration_path",
+    "resolve_torch_device",
     "validate_liveportrait_assets",
 ]

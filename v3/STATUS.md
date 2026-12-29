@@ -16,6 +16,10 @@ Local evidence under `v3/artifacts/live_motion/paired01`. The 30 fps preview mux
 
 System python3 with torch 2.10.0+cu128 on the 4070 Ti SUPER, GPU lock, `V3_LIVE_RENDER_COMPILE=1 V3_LIVE_RENDER_DEVICE=cuda:0`. Bare cuda failed torch.cuda.set_device at startup. The isolated renderer probe started on the main thread and rendered on one worker. For i=0..129 use yaw 5 sin(0.04 i) degrees, breath phase 0.05 i, epoch i // 65 and pts (i % 65) * 1600. All 130 JPEG byte strings distinct. Startup 5.74 s. Excluding first 10 calls, wall time through returned 720p JPEG p50 29.15 ms, p95 31.03 ms, max 34.28 ms, 33.93 fps unpaced. Peak PyTorch reserved 1090 MiB, not whole-device usage. Misses the 25 ms budget even without speech. Sample frame 39 under `v3/artifacts/live_render/probe_1/sample.jpg`. No speaking quality or sustained throughput claim.
 
+### Default CUDA retest
+
+The default renderer now resolves the current visible CUDA device once. Repeated the 130-frame isolated probe above with V3_LIVE_RENDER_DEVICE and V3_LIVE_RENDER_COMPILE unset. Startup, worker-thread rendering across two epochs and caller-thread cleanup succeeded. All 130 distinct JPEGs decoded at 1280×720. Frame 39 matched the prior explicit cuda:0 JPEG byte-for-byte. Startup 5.91 s, warm p50 30.79 ms, p95 31.65 ms and 32.15 fps. This fixes startup only. The combined timing problem remains. Renderer and session CPU tests passed 58 cases, including simulated multi-device tests.
+
 ### Speech IPC probe
 
 57 CPU tests passed with `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python3 -m pytest v3/tests/live_voice v3/tests/live_session -ra`. The first worker version resolved the R2 executable symlink to system Python, causing a missing loguru startup failure. For this diagnostic only, preserved the absolute venv executable path in memory before start. A fix and unmodified default retest are required.

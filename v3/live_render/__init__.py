@@ -63,6 +63,7 @@ from .liveportrait import (
     LivePortraitConfig,
     ValidatedLivePortraitAssets,
     resolve_calibration_path,
+    resolve_torch_device,
     validate_liveportrait_assets,
 )
 from .renderer import ENV_JPEG_QUALITY, Renderer
@@ -117,6 +118,7 @@ __all__ = [
     "ValidatedLivePortraitAssets",
     "decode_jpeg_rgb",
     "resolve_calibration_path",
+    "resolve_torch_device",
     "validate_and_normalize_control_state",
     "validate_jpeg_bytes",
     "validate_jpeg_quality",

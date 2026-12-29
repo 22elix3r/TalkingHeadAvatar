@@ -63,7 +63,7 @@ Calling `Renderer()` with no arguments uses the real persistent R1 LivePortrait 
 | LivePortrait weights | `v3/.local/r1/weights/liveportrait/` (5 pinned SHA-256 `.pth` files) | pinned in manifest |
 | Character pack | `v3/.local/r1/banana01/` (`master-720.png`, `plate-720.png`, `alpha.png`, SHA-256 verified) | pinned in manifest |
 | Calibration pack | First existing of `character_pack.assets.calibration_pack.path` (`v3/.local/r1/banana01/calibration.json`) then `v3/artifacts/r1/rotation_final/calibration.json`; strict revision + SHA-256 digest verification | `V3_LIVE_RENDER_CALIBRATION` |
-| Device | `cuda` (fails explicitly if CUDA is unavailable; pass `device="cpu"` explicitly for CPU) | `V3_LIVE_RENDER_DEVICE` |
+| Device | `cuda` (resolves once at `start()` from `torch.cuda.current_device()` to concrete `cuda:<index>`; explicit `cuda:<index>` and `cpu` are preserved; fails explicitly if CUDA is unavailable or an index is out of range) | `V3_LIVE_RENDER_DEVICE` |
 | FP16 autocast | `True` (on CUDA) | `V3_LIVE_RENDER_FP16` |
 | `torch.compile(mode="reduce-overhead")` | `True` (on CUDA, inductor cache under `v3/.local/r1/inductor_cache`) | `V3_LIVE_RENDER_COMPILE` |
 | AI disclosure badge | `True` (stamps `manifest["disclosure"]["label"]`) | `V3_LIVE_RENDER_STAMP_DISCLOSURE` |
@@ -84,6 +84,32 @@ flock v3/.gpu.lock python3 -m v3.portrait.calibrate \
   --out v3/.local/r1/banana01/calibration.json
 ```
 
+### PyTorch 2.10+ Unindexed `cuda` Startup & Explicit-Device Workaround
+
+In PyTorch `2.10.0+cu128` (observed on the local RTX 4070 Ti SUPER), calling
+`torch.cuda.set_device(torch.device("cuda"))` without a device index raises:
+
+```text
+ValueError: Expected a torch.device with a specified index or an integer, but got:cuda
+```
+
+`LivePortraitBackend.start()` resolves unindexed `"cuda"` once at startup via
+`resolve_torch_device()` using `torch.cuda.current_device()` (validated against
+`torch.cuda.device_count()`) and reuses that concrete indexed `torch.device("cuda:<index>")`
+across startup, scheduler/worker-thread `render()` calls, startup-failure cleanup, and `close()`.
+
+**Workaround / explicit GPU pinning:** On unpatched revisions (such as `df6e2e6`) or whenever
+you want to pin a specific visible GPU without querying `torch.cuda.current_device()`, set an
+explicit indexed device via environment variable or constructor argument:
+
+```sh
+V3_LIVE_RENDER_DEVICE=cuda:0 ...
+```
+
+or pass `Renderer(device="cuda:0")` / `LivePortraitConfig(device="cuda:0")` (or `device="cpu"`
+to run strictly on CPU without touching CUDA). Real GPU verification of bare `cuda` startup on
+the local RTX 4070 Ti SUPER remains a separate check serialized under `flock v3/.gpu.lock`.
+
 ## Runtime Environment
 
 Run in the R1 Python environment (repo root on `PYTHONPATH`, Python 3.11+, system `python3`
@@ -101,14 +127,16 @@ Serialize all real GPU runs on the local 16 GB RTX 4070 Ti SUPER with `flock v3/
 - **Lock serialization:** `Renderer` serializes `start()`, `render()`, and `close()` with an
   internal `threading.RLock`. `close()` waits for any in-flight `render()` to complete before
   freeing GPU tensors.
-- **CUDA-graph thread affinity:** `LivePortraitBackend.render_frame()` binds the configured
-  CUDA device via `torch.cuda.set_device(...)` so sequential calls from a worker thread
-  different from the `start()` thread execute safely. However, PyTorch
-  `torch.compile(mode="reduce-overhead")` maintains per-thread CUDA-graph trees. To avoid a
-  one-time recapture stall and extra graph VRAM, keep `start()`, `render()`, and `close()` on
-  one dedicated render thread (or disable compilation via `compile_models=False` /
-  `V3_LIVE_RENDER_COMPILE=0`). Pass `strict_thread_affinity=True` to enforce single-thread
-  rendering at runtime.
+- **CUDA-graph thread affinity:** `LivePortraitBackend` resolves any unindexed `"cuda"`
+  request once in `start()` into a concrete indexed `cuda:<index>` device, and reuses that
+  same concrete device in `torch.cuda.set_device(...)` across startup, scheduler/worker-thread
+  `render_frame()` calls, startup-failure cleanup, and `close()`. Sequential calls from a
+  worker thread different from the `start()` thread therefore execute on the same CUDA device.
+  However, PyTorch `torch.compile(mode="reduce-overhead")` maintains per-thread CUDA-graph
+  trees. To avoid a one-time recapture stall and extra graph VRAM, keep `start()`, `render()`,
+  and `close()` on one dedicated render thread (or disable compilation via
+  `compile_models=False` / `V3_LIVE_RENDER_COMPILE=0`). Pass `strict_thread_affinity=True` to
+  enforce single-thread rendering at runtime.
 - **Completed timing boundaries:** `LivePortraitRenderer` synchronizes its rotating CUDA
   surface event before reporting `render_model_ns`; `WholeShotCompositor` finishes its
   synchronous GPU→CPU 720p uint8 readback before reporting `compose_ns`; and `Renderer`
