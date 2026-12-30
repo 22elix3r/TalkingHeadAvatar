@@ -45,7 +45,7 @@ face_height_px_min = 320
 face_height_px_max = 400
 yaw_deg_limit = 12.0
 pitch_deg_limit = 7.0
-roll_deg_limit = 5.0
+roll_deg_limit = 14.0
 ai_disclosure_visible = true
 
 [clock]

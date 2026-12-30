@@ -66,6 +66,8 @@ from .liveportrait import (
     resolve_torch_device,
     validate_liveportrait_assets,
 )
+from .gpu_owner import DEFAULT_STAGE_ESTIMATE_MS, SchedulerTickMetrics, SingleOwnerGpuScheduler
+from .nvenc import EncodedAccessUnit, ZeroDelayNvencEncoder
 from .renderer import ENV_JPEG_QUALITY, Renderer
 
 __all__ = [
@@ -81,6 +83,7 @@ __all__ = [
     "DEFAULT_JPEG_QUALITY",
     "DEFAULT_MANIFEST_PATH",
     "DEFAULT_SURFACE_RING_SIZE",
+    "DEFAULT_STAGE_ESTIMATE_MS",
     "DEFAULT_WARMUP_FRAMES",
     "ENV_CALIBRATION",
     "ENV_COMPILE",
@@ -91,6 +94,7 @@ __all__ = [
     "ENV_STAMP_DISCLOSURE",
     "ENV_WARMUP_FRAMES",
     "EncodeError",
+    "EncodedAccessUnit",
     "FRAME_PERIOD_MS",
     "FrameEncoder",
     "FrameTiming",
@@ -110,12 +114,15 @@ __all__ = [
     "RendererLifecycleError",
     "SAMPLE_RATE_HZ",
     "SAMPLES_PER_FRAME",
+    "SchedulerTickMetrics",
+    "SingleOwnerGpuScheduler",
     "StaleEpochError",
     "TARGET_RENDER_ENCODE_P95_MS",
     "TimelineError",
     "UnsupportedControlError",
     "VIDEO_FPS",
     "ValidatedLivePortraitAssets",
+    "ZeroDelayNvencEncoder",
     "decode_jpeg_rgb",
     "resolve_calibration_path",
     "resolve_torch_device",

@@ -20,9 +20,12 @@ BYTES_PER_TICK: int = SAMPLES_PER_TICK * BYTES_PER_SAMPLE  # 3,200 bytes per tic
 
 SILENCE_TICK_PCM: bytes = b"\x00" * BYTES_PER_TICK
 
-# Default buffering and transport limits (V3_ONE_AVATAR_PLAN.md §3.1 & docs/v3/LIVE_SLICE.md).
-DEFAULT_MAX_UNACKED_TICKS: int = 6  # 200 ms lead limit
-DEFAULT_MAX_PCM_QUEUE_SAMPLES: int = 30_720  # 640 ms prepared PCM cap at 48 kHz
+# Default buffering and transport limits (V3_ONE_AVATAR_PLAN.md §3.1, FEASIBILITY.md §7).
+# Collapsed from legacy 2x30,720 (1,280 ms) double-buffering into ONE bounded 160-320 ms
+# prepared queue with <=40 ms (1,920 samples) irreversible sender exposure cap.
+DEFAULT_MAX_UNACKED_TICKS: int = 6  # 200 ms receiver/playback window limit
+DEFAULT_MAX_PCM_QUEUE_SAMPLES: int = 15_360  # 320 ms prepared PCM cap at 48 kHz (collapsed from 30,720)
+DEFAULT_MAX_IRREVERSIBLE_SENDER_SAMPLES: int = 1_920  # 40 ms irreversible sender exposure cap at 48 kHz
 DEFAULT_STARTUP_LEAD_SAMPLES: int = SAMPLES_PER_TICK  # 1 complete tick before speech onset
 DEFAULT_MAX_MOTION_SNAPSHOTS: int = 16
 DEFAULT_SHUTDOWN_TIMEOUT_S: float = 5.0
@@ -190,12 +193,16 @@ class SessionConfig:
 
     max_unacked_ticks: int = DEFAULT_MAX_UNACKED_TICKS
     max_pcm_queue_samples: int = DEFAULT_MAX_PCM_QUEUE_SAMPLES
+    max_irreversible_sender_samples: int = DEFAULT_MAX_IRREVERSIBLE_SENDER_SAMPLES
     max_output_queue_samples: int | None = None
     startup_lead_samples: int = DEFAULT_STARTUP_LEAD_SAMPLES
     max_motion_snapshots: int | None = None
     # None uses exact rational 1/30 s pacing; float >= 0 overrides tick period (e.g. fast CPU tests).
     tick_period_s: float | None = None
     max_catchup_ticks: int = 1
+    enable_drift_servo: bool = True
+    drift_servo_target_lead_samples: float | None = None
+    drift_servo_max_ppm: float = 500.0
     shutdown_timeout_s: float = DEFAULT_SHUTDOWN_TIMEOUT_S
     cancel_retry_interval_s: float = DEFAULT_CANCEL_RETRY_INTERVAL_S
     # Optional R0-compatible trace output and telemetry callback (never logs raw text/PCM/JPEG).
@@ -218,6 +225,18 @@ class SessionConfig:
             raise ValueError(
                 f"max_pcm_queue_samples must be an int >= {SAMPLES_PER_TICK}, "
                 f"got {self.max_pcm_queue_samples!r}"
+            )
+        if (
+            not _is_exact_int(self.max_irreversible_sender_samples)
+            or self.max_irreversible_sender_samples < 1
+        ):
+            raise ValueError(
+                "max_irreversible_sender_samples must be an int >= 1, "
+                f"got {self.max_irreversible_sender_samples!r}"
+            )
+        if not _is_finite_real(self.drift_servo_max_ppm) or float(self.drift_servo_max_ppm) <= 0.0:
+            raise ValueError(
+                f"drift_servo_max_ppm must be finite > 0, got {self.drift_servo_max_ppm!r}"
             )
         if self.max_output_queue_samples is not None:
             if (

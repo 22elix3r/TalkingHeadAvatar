@@ -73,6 +73,104 @@ def _torch_linear_to_srgb_u8(x: torch.Tensor) -> torch.Tensor:
     return (srgb.clamp(0.0, 1.0) * 255.0).round().to(torch.uint8)
 
 
+def rgb_u8_to_nv12_bt709_gpu(
+    rgb_u8: torch.Tensor,
+    out_nv12: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Zero-sync GPU BT.709 limited-range (MPEG) RGB uint8 (H, W, 3) -> NV12 uint8 (H*3//2, W).
+
+    Matches v2/native/media/gpu_encoder.cpp BT.709 MPEG range (Y in [16, 235], UV in [16, 240]).
+    Executes strictly on device with zero GPU->CPU synchronization.
+    """
+    if rgb_u8.ndim != 3 or rgb_u8.shape[2] != 3:
+        raise ValueError(f"Expected rgb_u8 shape (H, W, 3), got {tuple(rgb_u8.shape)}")
+    h, w, _ = rgb_u8.shape
+    if (h % 2) != 0 or (w % 2) != 0:
+        raise ValueError(f"NV12 requires even dimensions, got {w}x{h}")
+
+    rgb_f = rgb_u8.float()
+    r = rgb_f[..., 0]
+    g = rgb_f[..., 1]
+    b = rgb_f[..., 2]
+
+    # BT.709 limited-range Y (16..235)
+    y = (16.0 + (0.2126 * (219.0 / 255.0)) * r + (0.7152 * (219.0 / 255.0)) * g + (0.0722 * (219.0 / 255.0)) * b)
+    y_u8 = y.round().clamp_(16.0, 235.0).to(torch.uint8)
+
+    # 2x2 box-averaged chroma for 4:2:0 subsampling
+    rgb_half = rgb_f.view(h // 2, 2, w // 2, 2, 3).mean(dim=(1, 3))
+    rh = rgb_half[..., 0]
+    gh = rgb_half[..., 1]
+    bh = rgb_half[..., 2]
+
+    # BT.709 limited-range Cb/Cr (16..240)
+    cb = 128.0 + (-0.114572 * (224.0 / 255.0)) * rh + (-0.385428 * (224.0 / 255.0)) * gh + (0.5 * (224.0 / 255.0)) * bh
+    cr = 128.0 + (0.5 * (224.0 / 255.0)) * rh + (-0.454153 * (224.0 / 255.0)) * gh + (-0.045847 * (224.0 / 255.0)) * bh
+    cb_u8 = cb.round().clamp_(16.0, 240.0).to(torch.uint8)
+    cr_u8 = cr.round().clamp_(16.0, 240.0).to(torch.uint8)
+
+    if out_nv12 is None:
+        out_nv12 = torch.empty((h + h // 2, w), dtype=torch.uint8, device=rgb_u8.device)
+    out_nv12[:h, :].copy_(y_u8)
+    uv_view = out_nv12[h:, :].view(h // 2, w // 2, 2)
+    uv_view[..., 0].copy_(cb_u8)
+    uv_view[..., 1].copy_(cr_u8)
+    return out_nv12
+
+
+@dataclass
+class GpuSurfaceSlot:
+    """One slot in a rotating >=3 GPU surface ring for zero-sync compose -> NVENC handoff."""
+
+    slot_idx: int
+    rgb_u8: torch.Tensor  # (H, W, 3) uint8 on CUDA
+    nv12_u8: torch.Tensor  # (H*3//2, W) uint8 on CUDA (BT.709 limited-range NV12)
+    ready_event: torch.cuda.Event
+    consumer_event: torch.cuda.Event | None = None
+
+
+class GpuSurfaceRing:
+    """Rotating >=3 GPU surface ring with explicit CUDA event lifetime fencing."""
+
+    def __init__(
+        self,
+        *,
+        size: int = 3,
+        width: int = OUTPUT_WIDTH,
+        height: int = OUTPUT_HEIGHT,
+        device: torch.device,
+    ) -> None:
+        if int(size) < 3:
+            raise ValueError(f"GPU surface ring requires >= 3 surfaces, got {size}")
+        self.size = int(size)
+        self.width = int(width)
+        self.height = int(height)
+        self.device = device
+        self._cursor = 0
+        self.slots: tuple[GpuSurfaceSlot, ...] = tuple(
+            GpuSurfaceSlot(
+                slot_idx=i,
+                rgb_u8=torch.empty((self.height, self.width, 3), dtype=torch.uint8, device=device),
+                nv12_u8=torch.empty((self.height + self.height // 2, self.width), dtype=torch.uint8, device=device),
+                ready_event=torch.cuda.Event(enable_timing=False),
+            )
+            for i in range(self.size)
+        )
+
+    def acquire(self, stream: torch.cuda.Stream | None = None) -> GpuSurfaceSlot:
+        """Acquire the next ring slot, ensuring any registered consumer event has completed."""
+        slot = self.slots[self._cursor % self.size]
+        self._cursor += 1
+        if slot.consumer_event is not None:
+            target_stream = stream if stream is not None else torch.cuda.current_stream(self.device)
+            target_stream.wait_event(slot.consumer_event)
+        return slot
+
+    def mark_consumer_event(self, slot_idx: int, event: torch.cuda.Event) -> None:
+        """Register the consumer (e.g. NVENC / copy) completion event for a surface slot."""
+        self.slots[int(slot_idx) % self.size].consumer_event = event
+
+
 # ---------------------------------------------------------------------------
 # Optional occlusion-masked same-character oral interior atlas (ablatable)
 # ---------------------------------------------------------------------------
@@ -224,13 +322,18 @@ class CompositeDiagnostics:
     oral_interior_max_alpha: float
     torso_state: TorsoDynamicsState
     compose_ns: int
+    diagnostics_computed: bool = False
+    surface_idx: int = 0
+    gpu_rgb_u8: torch.Tensor | None = None
+    gpu_nv12_u8: torch.Tensor | None = None
+    ready_event: Any = None
 
 
 class WholeShotCompositor:
     """Composites 512x512 face into 1280x720 shot with torso mesh warp & linear-light blending.
 
-    Supports both deterministic CPU composition (fast 16384-entry LUT) and CUDA linear-light
-    composition (zero GPU->CPU->GPU roundtrip for the 512^2 moving region).
+    Supports both deterministic CPU composition (fast 16384-entry LUT) and zero-sync CUDA
+    linear-light composition with a rotating >=3 GPU RGB/NV12 surface ring for NVENC handoff.
     """
 
     def __init__(
@@ -242,6 +345,8 @@ class WholeShotCompositor:
         enable_oral_interior: bool = False,
         disclosure_label: str = "AI Character (Local Research Demo)",
         device: str | torch.device = "cpu",
+        compute_diagnostics: bool = False,
+        surface_ring_size: int = 3,
     ) -> None:
         self.pack = source_pack
         self.fps = int(fps)
@@ -249,9 +354,14 @@ class WholeShotCompositor:
         self.oral_atlas = oral_atlas
         self.enable_oral_interior = bool(enable_oral_interior)
         self.disclosure_label = disclosure_label
+        self.compute_diagnostics = bool(compute_diagnostics)
+        self.surface_ring_size = int(surface_ring_size)
+        if self.surface_ring_size < 3:
+            raise ValueError(f"surface_ring_size must be >= 3, got {self.surface_ring_size}")
         dev = torch.device(device)
         self.use_cuda = bool(dev.type == "cuda" and torch.cuda.is_available() and not self.enable_oral_interior)
         self.device = dev if self.use_cuda else torch.device("cpu")
+        self._gpu_surface_ring: GpuSurfaceRing | None = None
 
         # Precompute immutable linear-light buffers ONCE.
         self._bg_lin = srgb_to_linear(source_pack.clean_backdrop_720p)
@@ -308,6 +418,8 @@ class WholeShotCompositor:
             weight = np.clip(bm * (1.0 - 0.55 * (1.0 - bm) * hk), 0.0, 1.0)
             self._static_face_weight = weight[self._sy0:self._sy0 + self._ch, self._sx0:self._sx0 + self._cw]
         self._seam_ring = (self._static_face_weight > 0.15) & (self._static_face_weight < 0.85)
+        # Precomputed immutable host bool so CUDA compose never calls _g_seam_ring.any() per frame.
+        self._has_seam_ring: bool = bool(np.any(self._seam_ring))
 
         if self.use_cuda:
             self._init_cuda_buffers()
@@ -318,6 +430,9 @@ class WholeShotCompositor:
         src_rgba = np.concatenate([self._src_lin, self._src_matte[:, :, None]], axis=-1)
         self._g_src_rgba = torch.from_numpy(src_rgba).permute(2, 0, 1).unsqueeze(0).contiguous().to(dev)
         self._g_bg_lin = torch.from_numpy(self._bg_lin).permute(2, 0, 1).unsqueeze(0).contiguous().to(dev)
+        self._g_bg_u8_stride4 = (
+            _torch_linear_to_srgb_u8(self._g_bg_lin[0, :, ::4, ::4]).permute(1, 2, 0).float().contiguous()
+        )
         self._g_base_x = torch.from_numpy(self._base_x).to(dev)
         self._g_base_y = torch.from_numpy(self._base_y).to(dev)
         self._g_dx_norm = torch.from_numpy((self._base_x - self._neck_pivot[0]) / 260.0).to(dev)
@@ -328,6 +443,16 @@ class WholeShotCompositor:
         self._g_w_head = torch.from_numpy(self._w_head_shell).to(dev)
         self._g_face_w = torch.from_numpy(self._static_face_weight).unsqueeze(0).unsqueeze(0).to(dev)
         self._g_seam_ring = torch.from_numpy(self._seam_ring).to(dev)
+        self._gpu_surface_ring = GpuSurfaceRing(
+            size=self.surface_ring_size,
+            width=OUTPUT_WIDTH,
+            height=OUTPUT_HEIGHT,
+            device=dev,
+        )
+
+    @property
+    def gpu_surface_ring(self) -> GpuSurfaceRing | None:
+        return self._gpu_surface_ring
 
     def reset_dynamics(self) -> None:
         self._sh_yaw = 0.0
@@ -411,8 +536,15 @@ class WholeShotCompositor:
         state: ControlState,
         torso: TorsoDynamicsState,
         placement: SubjectPlacement | None,
-    ) -> tuple[np.ndarray, float, float]:
+        *,
+        compute_diagnostics: bool = False,
+        return_gpu_tensor: bool = False,
+        output_nv12: bool = False,
+    ) -> tuple[np.ndarray | torch.Tensor, float, float, int, torch.Tensor, torch.Tensor | None, torch.cuda.Event]:
+        assert self._gpu_surface_ring is not None
         with torch.no_grad():
+            slot = self._gpu_surface_ring.acquire()
+
             roll_rad = math.radians(state.roll_deg)
             cr, sr = math.cos(roll_rad), math.sin(roll_rad)
             roll_dx = (cr - 1.0) * self._g_hx - sr * self._g_hy
@@ -457,7 +589,7 @@ class WholeShotCompositor:
                     / 255.0
                 )
             face_lin = _torch_srgb_to_linear(face_srgb)
-            if self._crop_sz != MOVING_REGION_SIZE:
+            if face_lin.shape[2] != self._crop_sz or face_lin.shape[3] != self._crop_sz:
                 face_lin = F.interpolate(face_lin, size=(self._crop_sz, self._crop_sz), mode="bilinear", align_corners=False)
 
             fg = face_lin[:, :, self._sy0 : self._sy0 + self._ch, self._sx0 : self._sx0 + self._cw]
@@ -465,8 +597,10 @@ class WholeShotCompositor:
             loc_m = warped_matte[:, :, self._dy0 : self._dy0 + self._ch, self._dx0 : self._dx0 + self._cw]
             eff_w = self._g_face_w if self._whole_head else self._g_face_w * loc_m
 
-            seam_diff = (fg - bg).abs().mean(dim=1)[0]
-            seam_l1 = float(seam_diff[self._g_seam_ring].mean().item()) if bool(self._g_seam_ring.any()) else 0.0
+            seam_scalar_gpu: torch.Tensor | None = None
+            if compute_diagnostics and self._has_seam_ring:
+                seam_diff = (fg - bg).abs().mean(dim=1)[0]
+                seam_scalar_gpu = seam_diff[self._g_seam_ring].mean()
 
             shot_lin[:, :, self._dy0 : self._dy0 + self._ch, self._dx0 : self._dx0 + self._cw] = (
                 fg * eff_w + bg * (1.0 - eff_w)
@@ -479,42 +613,90 @@ class WholeShotCompositor:
                     (self._g_base_x, self._g_base_y),
                     (self.pack.crop_transform.center_x, self.pack.crop_transform.center_y),
                 )
-            u8_gpu = _torch_linear_to_srgb_u8(shot_lin[0]).permute(1, 2, 0).contiguous()
 
-            # Sampled pure-background check (strided by 4 for sub-0.1ms diagnostic)
-            pure_bg = warped_matte[0, 0, ::4, ::4] < 0.01
-            if bool(pure_bg.any()):
-                bg_u8 = _torch_linear_to_srgb_u8(self._g_bg_lin[0, :, ::4, ::4]).permute(1, 2, 0).float()
-                fr_u8 = u8_gpu[::4, ::4, :].float()
-                bg_err = float((fr_u8[pure_bg] - bg_u8[pure_bg]).abs().mean().item())
-            else:
-                bg_err = 0.0
+            u8_gpu = _torch_linear_to_srgb_u8(shot_lin[0]).permute(1, 2, 0)
+            slot.rgb_u8.copy_(u8_gpu)
 
-            frame_u8 = u8_gpu.cpu().numpy()
-            return frame_u8, seam_l1, bg_err
+            nv12_gpu: torch.Tensor | None = None
+            if output_nv12:
+                nv12_gpu = rgb_u8_to_nv12_bt709_gpu(slot.rgb_u8, out_nv12=slot.nv12_u8)
+
+            # Record surface-ready CUDA event BEFORE any optional diagnostic or host readback.
+            slot.ready_event.record()
+
+            seam_l1 = 0.0
+            bg_err = 0.0
+            if compute_diagnostics:
+                pure_bg = (warped_matte[0, 0, ::4, ::4] < 0.01).float()
+                pure_bg_count = pure_bg.sum()
+                fr_u8_s4 = slot.rgb_u8[::4, ::4, :].float()
+                bg_diff = (fr_u8_s4 - self._g_bg_u8_stride4).abs().mean(dim=-1)
+                bg_scalar_gpu = (bg_diff * pure_bg).sum() / pure_bg_count.clamp_min(1.0)
+                bg_scalar_gpu = torch.where(pure_bg_count > 0.0, bg_scalar_gpu, bg_scalar_gpu.new_zeros(()))
+                seam_val = seam_scalar_gpu if seam_scalar_gpu is not None else bg_scalar_gpu.new_zeros(())
+                # Single fused 2-element D2H transfer ONLY when compute_diagnostics=True.
+                diag_pair = torch.stack([seam_val, bg_scalar_gpu]).cpu().tolist()
+                seam_l1 = float(diag_pair[0])
+                bg_err = float(diag_pair[1])
+
+            if return_gpu_tensor:
+                out_tensor = nv12_gpu if (output_nv12 and nv12_gpu is not None) else slot.rgb_u8
+                return out_tensor, seam_l1, bg_err, slot.slot_idx, slot.rgb_u8, nv12_gpu, slot.ready_event
+
+            frame_u8 = slot.rgb_u8.cpu().numpy()
+            return frame_u8, seam_l1, bg_err, slot.slot_idx, slot.rgb_u8, nv12_gpu, slot.ready_event
 
     def compose(
         self,
-        face_rgb_512: np.ndarray,
+        face_rgb_512: np.ndarray | None,
         state: ControlState,
         *,
         stamp_disclosure: bool = False,
         evidence_class: str | None = None,
         face_gpu_512: torch.Tensor | None = None,
         placement: SubjectPlacement | None = None,
-    ) -> tuple[np.ndarray, CompositeDiagnostics]:
-        """Composite 512x512 rendered region into 1280x720 shot in linear light."""
+        compute_diagnostics: bool | None = None,
+        return_gpu_tensor: bool = False,
+        output_nv12: bool = False,
+    ) -> tuple[Any, CompositeDiagnostics]:
+        """Composite 512x512 rendered region into 1280x720 shot in linear light.
+
+        Live zero-sync path: pass `face_gpu_512`, `compute_diagnostics=False` (default),
+        `stamp_disclosure=False`, `return_gpu_tensor=True` (and optionally `output_nv12=True`).
+        Returns a GPU-resident tensor backed by the rotating >=3 surface ring with zero
+        blocking GPU->CPU synchronizations.
+        """
         t0 = time.perf_counter_ns()
         if placement is not None and not self.use_cuda:
             raise ValueError("The experimental placement path requires the CUDA compositor")
+        if return_gpu_tensor and not self.use_cuda:
+            raise ValueError("return_gpu_tensor=True requires the CUDA compositor")
+        if return_gpu_tensor and stamp_disclosure:
+            raise ValueError("stamp_disclosure=True (CPU OpenCV) cannot be combined with return_gpu_tensor=True")
+
+        use_diag = self.compute_diagnostics if compute_diagnostics is None else bool(compute_diagnostics)
         torso = self._step_torso_dynamics(state)
         oral_max_alpha = 0.0
+        surface_idx = 0
+        gpu_rgb_u8: torch.Tensor | None = None
+        gpu_nv12_u8: torch.Tensor | None = None
+        ready_event: Any = None
 
         if self.use_cuda:
-            frame_u8, seam_l1, bg_err = self._compose_cuda(face_rgb_512, face_gpu_512, state, torso, placement)
+            frame_out, seam_l1, bg_err, surface_idx, gpu_rgb_u8, gpu_nv12_u8, ready_event = self._compose_cuda(
+                face_rgb_512,
+                face_gpu_512,
+                state,
+                torso,
+                placement,
+                compute_diagnostics=use_diag,
+                return_gpu_tensor=return_gpu_tensor,
+                output_nv12=output_nv12,
+            )
         else:
-            if face_rgb_512.shape != (MOVING_REGION_SIZE, MOVING_REGION_SIZE, 3):
-                raise ValueError(f"Expected 512x512x3 face region, got {face_rgb_512.shape}")
+            if face_rgb_512 is None or face_rgb_512.shape != (MOVING_REGION_SIZE, MOVING_REGION_SIZE, 3):
+                shape_desc = None if face_rgb_512 is None else face_rgb_512.shape
+                raise ValueError(f"Expected 512x512x3 face region, got {shape_desc}")
 
             map_x, map_y = self._build_torso_remap(state, torso)
             warped_src_lin = cv2.remap(
@@ -545,28 +727,34 @@ class WholeShotCompositor:
             eff_mask = self._static_face_weight if self._whole_head else self._static_face_weight * local_matte
             bg_roi = shot_lin[self._dy0 : self._dy0 + self._ch, self._dx0 : self._dx0 + self._cw]
             fg_roi = face_placed[self._sy0 : self._sy0 + self._ch, self._sx0 : self._sx0 + self._cw]
-            seam_l1 = float(np.mean(np.abs(fg_roi[self._seam_ring] - bg_roi[self._seam_ring]))) if np.any(self._seam_ring) else 0.0
+            if use_diag and self._has_seam_ring:
+                seam_l1 = float(np.mean(np.abs(fg_roi[self._seam_ring] - bg_roi[self._seam_ring])))
+            else:
+                seam_l1 = 0.0
 
             em3 = eff_mask[:, :, None]
             shot_lin[self._dy0 : self._dy0 + self._ch, self._dx0 : self._dx0 + self._cw] = fg_roi * em3 + bg_roi * (1.0 - em3)
-            frame_u8 = linear_to_srgb_u8(shot_lin)
+            frame_out = linear_to_srgb_u8(shot_lin)
 
-            pure_bg = warped_matte[::4, ::4] < 0.01
-            if np.any(pure_bg):
-                bg_err = float(
-                    np.mean(
-                        np.abs(
-                            frame_u8[::4, ::4][pure_bg].astype(np.float32)
-                            - self.pack.clean_backdrop_720p[::4, ::4][pure_bg].astype(np.float32)
+            if use_diag:
+                pure_bg = warped_matte[::4, ::4] < 0.01
+                if np.any(pure_bg):
+                    bg_err = float(
+                        np.mean(
+                            np.abs(
+                                frame_out[::4, ::4][pure_bg].astype(np.float32)
+                                - self.pack.clean_backdrop_720p[::4, ::4][pure_bg].astype(np.float32)
+                            )
                         )
                     )
-                )
+                else:
+                    bg_err = 0.0
             else:
                 bg_err = 0.0
 
         ev_cls = evidence_class or self.pack.evidence_class
         if stamp_disclosure:
-            frame_u8 = stamp_disclosure_and_evidence(frame_u8, self.disclosure_label, ev_cls)
+            frame_out = stamp_disclosure_and_evidence(frame_out, self.disclosure_label, ev_cls)
 
         diag = CompositeDiagnostics(
             output_resolution=(OUTPUT_WIDTH, OUTPUT_HEIGHT),
@@ -577,8 +765,13 @@ class WholeShotCompositor:
             oral_interior_max_alpha=oral_max_alpha,
             torso_state=torso,
             compose_ns=time.perf_counter_ns() - t0,
+            diagnostics_computed=use_diag,
+            surface_idx=surface_idx,
+            gpu_rgb_u8=gpu_rgb_u8,
+            gpu_nv12_u8=gpu_nv12_u8,
+            ready_event=ready_event,
         )
-        return frame_u8, diag
+        return frame_out, diag
 
 
 # ---------------------------------------------------------------------------
@@ -753,7 +946,12 @@ def _main(argv: list[str] | None = None) -> int:
 
     pack = build_synthetic_fixture_pack()
     atlas = OralInteriorAtlas.synthetic_fixture_atlas() if args.enable_oral_interior else None
-    comp = WholeShotCompositor(pack, oral_atlas=atlas, enable_oral_interior=args.enable_oral_interior)
+    comp = WholeShotCompositor(
+        pack,
+        oral_atlas=atlas,
+        enable_oral_interior=args.enable_oral_interior,
+        compute_diagnostics=True,
+    )
     st = ControlState(
         yaw_deg=args.yaw,
         pitch_deg=1.5,
@@ -761,7 +959,7 @@ def _main(argv: list[str] | None = None) -> int:
         controls={"jaw": args.jaw},
         breath_phase_rad=math.pi * 0.5,
     )
-    frame, diag = comp.compose(pack.source_crop_512, st, stamp_disclosure=True)
+    frame, diag = comp.compose(pack.source_crop_512, st, stamp_disclosure=True, compute_diagnostics=True)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(args.out), cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
     print(

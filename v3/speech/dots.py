@@ -801,6 +801,1050 @@ def verify_runtime_source(src: Path) -> None:
                 raise UnsafeArtifactError(f"Conflicting imported module {name}")
 
 
+# ---------------------------------------------------------------------------
+# Stage 1A: Adaptive <-55 dBFS leading-silence trimmer (CPU-safe, sample-exact)
+# ---------------------------------------------------------------------------
+
+
+class AdaptiveLeadingSilenceTrimmer:
+    """Stateful leading-silence trimmer removing near-silent vocoder startup ticks (<-55 dBFS).
+
+    Invariants:
+    - Never trims mid-utterance pauses: once any 10 ms frame meets/exceeds `threshold_dbfs`
+      (or `max_trim_ms` is reached), switches permanently to transparent passthrough.
+    - Applies a short cosine fade-in (default 2 ms) only when leading samples were trimmed.
+    - Reports exact integer trimmed sample counts so 48 kHz source/presentation accounting
+      remains auditable and honest.
+    """
+
+    def __init__(
+        self,
+        *,
+        sample_rate: int = PRESENTATION_SAMPLE_RATE,
+        threshold_dbfs: float = -55.0,
+        frame_ms: float = 10.0,
+        fade_in_ms: float = 2.0,
+        max_trim_ms: float = 400.0,
+    ) -> None:
+        if sample_rate <= 0:
+            raise ValueError(f"sample_rate must be positive, got {sample_rate}")
+        self.sample_rate = int(sample_rate)
+        self.threshold_dbfs = float(threshold_dbfs)
+        self.threshold_rms = float(10.0 ** (self.threshold_dbfs / 20.0))
+        self.frame_samples = max(1, int(round((float(frame_ms) * self.sample_rate) / 1000.0)))
+        self.fade_in_samples = max(0, int(round((float(fade_in_ms) * self.sample_rate) / 1000.0)))
+        self.max_trim_samples = max(0, int(round((float(max_trim_ms) * self.sample_rate) / 1000.0)))
+
+        self._active: bool = False
+        self._trimmed_samples: int = 0
+        self._pending: np.ndarray = np.zeros(0, dtype=np.float32)
+        self._fade_remaining: int = 0
+        self._fade_total: int = 0
+
+    @property
+    def onset_reached(self) -> bool:
+        return self._active
+
+    @property
+    def trimmed_samples(self) -> int:
+        return self._trimmed_samples
+
+    def _apply_fade_in(self, audio: np.ndarray) -> np.ndarray:
+        if self._fade_remaining <= 0 or len(audio) == 0:
+            return audio
+        out = audio.copy()
+        n_apply = min(len(out), self._fade_remaining)
+        done = self._fade_total - self._fade_remaining
+        idx = np.arange(done, done + n_apply, dtype=np.float32)
+        ramp = 0.5 * (1.0 - np.cos(math.pi * (idx + 1.0) / float(self._fade_total)))
+        out[:n_apply] *= ramp
+        self._fade_remaining -= n_apply
+        return out
+
+    def process(self, pcm: np.ndarray) -> tuple[np.ndarray, int]:
+        """Process one float32 chunk; returns `(emitted_pcm, trimmed_samples_now)`."""
+        arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
+        if len(arr) == 0:
+            return np.zeros(0, dtype=np.float32), 0
+        if self._active:
+            return self._apply_fade_in(arr), 0
+
+        buf = np.concatenate([self._pending, arr]) if len(self._pending) > 0 else arr
+        self._pending = np.zeros(0, dtype=np.float32)
+
+        cursor = 0
+        trimmed_now = 0
+        n = len(buf)
+        while cursor + self.frame_samples <= n:
+            frame = buf[cursor : cursor + self.frame_samples]
+            centered = frame - float(np.mean(frame))
+            rms = float(np.sqrt(np.mean(centered * centered)))
+            if rms >= self.threshold_rms or (self._trimmed_samples + trimmed_now) >= self.max_trim_samples:
+                self._active = True
+                break
+            cursor += self.frame_samples
+            trimmed_now += self.frame_samples
+
+        self._trimmed_samples += trimmed_now
+        if self._active:
+            if self._trimmed_samples > 0 and self.fade_in_samples > 0:
+                self._fade_total = self.fade_in_samples
+                self._fade_remaining = self.fade_in_samples
+            emitted = np.ascontiguousarray(buf[cursor:], dtype=np.float32)
+            return self._apply_fade_in(emitted), trimmed_now
+
+        # Still strictly below threshold; hold sub-frame remainder (< 10 ms) for next chunk.
+        if cursor < n:
+            self._pending = buf[cursor:].copy()
+        return np.zeros(0, dtype=np.float32), trimmed_now
+
+    def flush(self) -> tuple[np.ndarray, int]:
+        """Flush any held sub-frame tail at normal EOF."""
+        if len(self._pending) == 0:
+            return np.zeros(0, dtype=np.float32), 0
+        tail = self._pending
+        self._pending = np.zeros(0, dtype=np.float32)
+        if not self._active:
+            centered = tail - float(np.mean(tail))
+            rms = float(np.sqrt(np.mean(centered * centered)))
+            if rms < self.threshold_rms and self._trimmed_samples < self.max_trim_samples:
+                n_trim = len(tail)
+                self._trimmed_samples += n_trim
+                return np.zeros(0, dtype=np.float32), n_trim
+            self._active = True
+            if self._trimmed_samples > 0 and self.fade_in_samples > 0:
+                self._fade_total = self.fade_in_samples
+                self._fade_remaining = self.fade_in_samples
+        return self._apply_fade_in(np.ascontiguousarray(tail, dtype=np.float32)), 0
+
+
+# ---------------------------------------------------------------------------
+# Stage 1A: Post-prompt KV/state snapshotting, split BigVGAN, micro-quanta
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class PromptKVSnapshot:
+    """Immutable GPU snapshot of post-_prefill_pair_prompt() session state (<8 MiB)."""
+
+    cache_key: tuple[Any, ...]
+    template_name: str
+    ode_method: str
+    num_steps: int
+    guidance_scale: float
+    speaker_scale: float
+    eos_threshold: float
+    max_generate_length: int
+    initial_silence_audio_tokens: int
+    interleave_mode: str
+    initial_lookahead: int
+    ta_per_tta: int
+    warmup_ta: int
+    prefix_token_ids: tuple[int, ...]
+    pending_token_ids: tuple[int, ...]
+    started: bool
+    preconsumed_pending: bool
+    g_cond: Any
+    llm_cache_kind: str  # "static" | "dynamic" | "none"
+    llm_layers: tuple[tuple[Any, Any], ...]
+    llm_seq_len: int
+    llm_hiddens: Any
+    fm_seq_len: int
+    fm_capacity: int
+    fm_sequence_prefix: Any
+    fm_cfg_sequence_prefix: Any
+    patch_encoder_conv_tail: Any
+    patch_encoder_layers: tuple[tuple[Any, Any], ...]
+    patch_encoder_seq_len: int
+    patch_encoder_capacity: int
+    patch_encoder_static: bool
+    dit_cache_k_prefix: Any
+    dit_cache_v_prefix: Any
+    dit_valid_tokens: int
+    dit_capacity_patches: int
+    dit_capacity_tokens: int
+    dit_nfe: int
+    dit_all_mods_by_ode: Any
+    dit_schedule: Any
+    build_ms: float
+
+
+def _snapshot_double_streaming_session(
+    session: Any,
+    *,
+    cache_key: tuple[Any, ...],
+    preconsume_pending: bool = True,
+    build_ms: float = 0.0,
+) -> PromptKVSnapshot:
+    """Capture a deep, isolated GPU snapshot of a freshly prefilled DoubleStreamingSession."""
+    import torch
+    from transformers import StaticCache
+
+    if preconsume_pending and session._pending_token_ids and not session._started:
+        # Pre-consume immutable prompt-suffix + TTS_INTERLEAVE_PREFIX tokens into the LLM KV cache
+        # WITHOUT appending an FM hidden chunk (identical to causal prefix attention).
+        pending_ids = torch.tensor(
+            [list(session._pending_token_ids)],
+            dtype=torch.long,
+            device=session.device,
+        )
+        with torch.no_grad():
+            with torch.autocast(
+                device_type=session.device.type,
+                dtype=session._dtype,
+                enabled=session._use_amp,
+            ):
+                _, session._state.llm_hiddens, _ = session.model._get_llm_inference().step(
+                    session._state.llm_state,
+                    input_ids=pending_ids,
+                    request_logits=False,
+                    compile_static=True,
+                    optimize=session.model._optimize_enabled,
+                    max_sequence_length=session.model._llm_max_sequence_length,
+                )
+        session._pending_token_ids.clear()
+        session._started = True
+
+    state = session._state
+    llm_state = state.llm_state
+    llm_seq_len = int(llm_state.seq_len)
+    llm_cache = llm_state.cache
+    llm_layers: list[tuple[Any, Any]] = []
+    if llm_cache is None:
+        llm_cache_kind = "none"
+    elif isinstance(llm_cache, StaticCache):
+        llm_cache_kind = "static"
+        for layer in llm_cache.layers:
+            llm_layers.append(
+                (
+                    layer.keys[..., :llm_seq_len, :].detach().clone(),
+                    layer.values[..., :llm_seq_len, :].detach().clone(),
+                )
+            )
+    else:
+        llm_cache_kind = "dynamic"
+        for layer in llm_cache.layers:
+            llm_layers.append(
+                (
+                    layer.keys[..., :llm_seq_len, :].detach().clone(),
+                    layer.values[..., :llm_seq_len, :].detach().clone(),
+                )
+            )
+
+    fm_seq_len = int(state.fm_seq_len)
+    fm_seq_pref = state.fm_sequence[:, :fm_seq_len].detach().clone() if state.fm_sequence is not None else None
+    fm_cfg_pref = (
+        state.fm_cfg_sequence[:, :fm_seq_len].detach().clone()
+        if state.fm_cfg_sequence is not None
+        else None
+    )
+
+    pe_state = state.patch_encoder_state
+    pe_layers: list[tuple[Any, Any]] = []
+    pe_conv_tail = None
+    pe_seq_len = 0
+    pe_capacity = 0
+    pe_static = True
+    if pe_state is not None:
+        pe_conv_tail = pe_state.conv_tail.detach().clone()
+        pe_seq_len = int(pe_state.seq_len)
+        pe_static = bool(getattr(pe_state, "static", True))
+        if pe_state.layer_caches:
+            pe_capacity = int(pe_state.layer_caches[0][0].size(2))
+            for k, v in pe_state.layer_caches:
+                pe_layers.append(
+                    (
+                        k[:, :, :pe_seq_len, :].detach().clone(),
+                        v[:, :, :pe_seq_len, :].detach().clone(),
+                    )
+                )
+
+    dit_state = state.fm_dit_state
+    dit_cache = getattr(dit_state, "cache", None)
+    dit_k_pref = None
+    dit_v_pref = None
+    dit_valid = 0
+    dit_cap_p = 0
+    dit_cap_t = 0
+    dit_nfe = 0
+    if dit_cache is not None:
+        dit_valid = int(dit_cache.valid_tokens)
+        dit_cap_p = int(dit_cache.capacity_patches)
+        dit_cap_t = int(dit_cache.capacity_tokens)
+        dit_nfe = int(dit_cache.nfe)
+        dit_k_pref = dit_cache.cache_k[..., :dit_valid, :].detach().clone()
+        dit_v_pref = dit_cache.cache_v[..., :dit_valid, :].detach().clone()
+
+    dit_mods = getattr(dit_state, "all_mods_by_ode", None)
+    dit_mods_clone = None if dit_mods is None else dit_mods.detach().clone()
+
+    return PromptKVSnapshot(
+        cache_key=cache_key,
+        template_name=str(session.template_name),
+        ode_method=str(session.ode_method),
+        num_steps=int(session.num_steps),
+        guidance_scale=float(session.guidance_scale),
+        speaker_scale=float(session.speaker_scale),
+        eos_threshold=float(session.eos_threshold),
+        max_generate_length=int(session.max_generate_length),
+        initial_silence_audio_tokens=int(session._initial_silence_audio_tokens),
+        interleave_mode=str(session.interleave_mode),
+        initial_lookahead=int(session.initial_lookahead),
+        ta_per_tta=int(session.ta_per_tta),
+        warmup_ta=int(session.warmup_ta),
+        prefix_token_ids=tuple(session._prefix_token_ids),
+        pending_token_ids=tuple(session._pending_token_ids),
+        started=bool(session._started),
+        preconsumed_pending=bool(preconsume_pending),
+        g_cond=None if session._g_cond is None else session._g_cond.detach().clone(),
+        llm_cache_kind=llm_cache_kind,
+        llm_layers=tuple(llm_layers),
+        llm_seq_len=llm_seq_len,
+        llm_hiddens=None if state.llm_hiddens is None else state.llm_hiddens.detach().clone(),
+        fm_seq_len=fm_seq_len,
+        fm_capacity=int(state.fm_capacity),
+        fm_sequence_prefix=fm_seq_pref,
+        fm_cfg_sequence_prefix=fm_cfg_pref,
+        patch_encoder_conv_tail=pe_conv_tail,
+        patch_encoder_layers=tuple(pe_layers),
+        patch_encoder_seq_len=pe_seq_len,
+        patch_encoder_capacity=pe_capacity,
+        patch_encoder_static=pe_static,
+        dit_cache_k_prefix=dit_k_pref,
+        dit_cache_v_prefix=dit_v_pref,
+        dit_valid_tokens=dit_valid,
+        dit_capacity_patches=dit_cap_p,
+        dit_capacity_tokens=dit_cap_t,
+        dit_nfe=dit_nfe,
+        dit_all_mods_by_ode=dit_mods_clone,
+        dit_schedule=getattr(dit_state, "schedule", None),
+        build_ms=float(build_ms),
+    )
+
+
+def _restore_session_from_kv_snapshot(
+    runtime: Any,
+    snap: PromptKVSnapshot,
+    *,
+    reusable_dit_cache_pool: dict[tuple[Any, ...], Any] | None = None,
+    reusable_pe_cache_pool: dict[tuple[Any, ...], Any] | None = None,
+) -> Any:
+    """Instantiate a fresh DoubleStreamingSession directly from a GPU PromptKVSnapshot (<1 ms).
+
+    Preserves transformers StaticCache `mark_static_address` GPU pointers in-place so
+    compiled CUDA graphs remain 100% valid across turns without re-running WAV load or prefill.
+    """
+    import torch
+    from transformers import DynamicCache
+    from dots_tts.modules.backbone.dit_inference import DiTKvCache, DiTSolverState
+    from dots_tts.modules.backbone.encoder_inference import SemanticEncoderDecodeState
+    from dots_tts.runtime_double_streaming import DoubleStreamingSession
+    from dots_tts.utils.util import get_dtype
+
+    sess = object.__new__(DoubleStreamingSession)
+    sess.runtime = runtime
+    sess.model = runtime.model
+    sess.device = runtime.device
+    sess.template_name = snap.template_name
+    sess.ode_method = snap.ode_method
+    sess.num_steps = snap.num_steps
+    sess.guidance_scale = snap.guidance_scale
+    sess.speaker_scale = snap.speaker_scale
+    sess.eos_threshold = snap.eos_threshold
+    sess.max_generate_length = snap.max_generate_length
+    sess.interleave_mode = snap.interleave_mode
+    sess.initial_lookahead = snap.initial_lookahead
+    sess.ta_per_tta = snap.ta_per_tta
+    sess.warmup_ta = snap.warmup_ta
+    sess._initial_silence_audio_tokens = snap.initial_silence_audio_tokens
+    sess._dtype = get_dtype(runtime.precision)
+    sess._use_amp = sess.device.type == "cuda" and sess._dtype in {
+        torch.float16,
+        torch.bfloat16,
+    }
+    sess._prefix_token_ids = snap.prefix_token_ids
+    sess._pending_token_ids = list(snap.pending_token_ids)
+
+    # Re-acquire static FM + LLM workspaces using runtime's full max_generate_length bucket.
+    state = sess.model._allocate_generate_state(
+        max_audio_patch_count=runtime.max_generate_length,
+        device=sess.device,
+        dtype=sess._dtype,
+    )
+
+    # Restore LLM KV cache in-place (preserving StaticLayer static GPU tensor addresses!).
+    llm_state = state.llm_state
+    llm_seq_len = snap.llm_seq_len
+    if snap.llm_cache_kind == "static":
+        cache = llm_state.cache
+        if cache is None:
+            raise RuntimeError("Expected StaticCache in optimized LLMInferenceState.")
+        for layer_idx, (sk, sv) in enumerate(snap.llm_layers):
+            layer = cache.layers[layer_idx]
+            if not getattr(layer, "is_initialized", False):
+                layer.lazy_initialization(sk, sv)
+            layer.keys.zero_()
+            layer.values.zero_()
+            layer.keys[..., :llm_seq_len, :].copy_(sk)
+            layer.values[..., :llm_seq_len, :].copy_(sv)
+        llm_state.seq_len = llm_seq_len
+    elif snap.llm_cache_kind == "dynamic":
+        dyn = DynamicCache()
+        for layer_idx, (sk, sv) in enumerate(snap.llm_layers):
+            dyn.update(sk.clone(), sv.clone(), layer_idx)
+        llm_state.cache = dyn
+        llm_state.seq_len = llm_seq_len
+    else:
+        llm_state.seq_len = llm_seq_len
+
+    state.llm_hiddens = None if snap.llm_hiddens is None else snap.llm_hiddens.clone()
+
+    # Restore FM static sequence prefixes in-place.
+    state.fm_seq_len = snap.fm_seq_len
+    if snap.fm_sequence_prefix is not None and state.fm_sequence is not None:
+        state.fm_sequence[:, : snap.fm_seq_len].copy_(snap.fm_sequence_prefix)
+    if snap.fm_cfg_sequence_prefix is not None and state.fm_cfg_sequence is not None:
+        state.fm_cfg_sequence[:, : snap.fm_seq_len].copy_(snap.fm_cfg_sequence_prefix)
+
+    # Restore semantic patch encoder KV state (reusing GPU buffer when pool supplied).
+    if snap.patch_encoder_conv_tail is not None and snap.patch_encoder_layers:
+        k0 = snap.patch_encoder_layers[0][0]
+        pe_cap = snap.patch_encoder_capacity if snap.patch_encoder_static else snap.patch_encoder_seq_len
+        pe_key = (
+            len(snap.patch_encoder_layers),
+            tuple(k0.shape[:2]),
+            pe_cap,
+            int(k0.shape[-1]),
+            str(k0.device),
+            k0.dtype,
+            snap.patch_encoder_static,
+        )
+        if reusable_pe_cache_pool is not None and pe_key in reusable_pe_cache_pool and snap.patch_encoder_static:
+            pe_layers = reusable_pe_cache_pool[pe_key]
+        else:
+            pe_layers = tuple(
+                (
+                    torch.zeros(
+                        (k0.shape[0], k0.shape[1], pe_cap, k0.shape[3]),
+                        device=k0.device,
+                        dtype=k0.dtype,
+                    ),
+                    torch.zeros(
+                        (k0.shape[0], k0.shape[1], pe_cap, k0.shape[3]),
+                        device=k0.device,
+                        dtype=k0.dtype,
+                    ),
+                )
+                for _ in snap.patch_encoder_layers
+            )
+            if reusable_pe_cache_pool is not None and snap.patch_encoder_static:
+                reusable_pe_cache_pool[pe_key] = pe_layers
+        for (dk, dv), (sk, sv) in zip(pe_layers, snap.patch_encoder_layers, strict=True):
+            dk.zero_()
+            dv.zero_()
+            dk[:, :, : snap.patch_encoder_seq_len, :].copy_(sk)
+            dv[:, :, : snap.patch_encoder_seq_len, :].copy_(sv)
+        state.patch_encoder_state = SemanticEncoderDecodeState(
+            conv_tail=snap.patch_encoder_conv_tail.clone(),
+            layer_caches=pe_layers,
+            seq_len=snap.patch_encoder_seq_len,
+            static=snap.patch_encoder_static,
+        )
+
+    # Restore DiT KV cache state (reusing static bucket buffer when pool supplied).
+    dit_cache_obj = None
+    if snap.dit_cache_k_prefix is not None and snap.dit_cache_v_prefix is not None:
+        sk0 = snap.dit_cache_k_prefix
+        full_shape = (*sk0.shape[:-2], snap.dit_capacity_tokens, sk0.shape[-1])
+        dit_key = (full_shape, str(sk0.device), sk0.dtype)
+        if reusable_dit_cache_pool is not None and dit_key in reusable_dit_cache_pool:
+            buf_k, buf_v = reusable_dit_cache_pool[dit_key]
+        else:
+            buf_k = torch.zeros(full_shape, device=sk0.device, dtype=sk0.dtype)
+            buf_v = torch.zeros(full_shape, device=sk0.device, dtype=sk0.dtype)
+            if reusable_dit_cache_pool is not None:
+                reusable_dit_cache_pool[dit_key] = (buf_k, buf_v)
+        buf_k.zero_()
+        buf_v.zero_()
+        buf_k[..., : snap.dit_valid_tokens, :].copy_(snap.dit_cache_k_prefix)
+        buf_v[..., : snap.dit_valid_tokens, :].copy_(snap.dit_cache_v_prefix)
+        dit_cache_obj = DiTKvCache(
+            capacity_patches=snap.dit_capacity_patches,
+            capacity_tokens=snap.dit_capacity_tokens,
+            nfe=snap.dit_nfe,
+            cache_k=buf_k,
+            cache_v=buf_v,
+            valid_tokens=snap.dit_valid_tokens,
+        )
+
+    state.fm_dit_state = DiTSolverState(
+        cache=dit_cache_obj,
+        all_mods_by_ode=(
+            None if snap.dit_all_mods_by_ode is None else snap.dit_all_mods_by_ode.clone()
+        ),
+        schedule=snap.dit_schedule,
+    )
+    state.end_flag = False
+
+    sess._state = state
+    sess._vocoder_inference = sess.model._get_vocoder_inference()
+    sess._vocoder_state = sess._vocoder_inference.init_stream_state(
+        batch_size=1,
+        chunk_size=sess.model.core.latent_patch_size,
+    )
+    sess._g_cond = None if snap.g_cond is None else snap.g_cond.clone()
+    sess._started = snap.started
+    sess._text_finished = False
+    sess._closed = False
+    sess._decoded_patch_count = 0
+    sess._text_token_buffer = []
+    sess._debug_audio_events = []
+    return sess
+
+
+class SplitBigVGANDecoder:
+    """Splits BigVGAN AudioVAE.decoder into 6 compiled <=6.5 ms micro-quanta without modifying dots_tts."""
+
+    def __init__(self, vocoder_inference: Any, *, optimize: bool = True) -> None:
+        self.vocoder_inference = vocoder_inference
+        self.vocoder = vocoder_inference.vocoder
+        self.decoder = self.vocoder.decoder
+        self.optimize = bool(optimize)
+        self.num_stages = int(self.decoder.num_upsamples)
+        self._compiled_stages: list[Any] = []
+        self._build_stages()
+
+    def _make_stage_fn(self, stage_idx: int) -> Any:
+        dec = self.decoder
+        num_kernels = int(dec.num_kernels)
+        is_first = stage_idx == 0
+        is_last = stage_idx == (self.num_stages - 1)
+        ups_i = dec.ups[stage_idx]
+        rbs_i = [dec.resblocks[stage_idx * num_kernels + j] for j in range(num_kernels)]
+        use_tanh = bool(dec.h.get("use_tanh_at_final", True))
+
+        def _stage(x: Any) -> Any:
+            import torch
+
+            if is_first:
+                x = dec.conv_pre(x)
+            for up in ups_i:
+                x = up(x)
+            xs = rbs_i[0](x)
+            for rb in rbs_i[1:]:
+                xs = xs + rb(x)
+            x = xs / float(num_kernels)
+            if is_last:
+                x = dec.activation_post(x)
+                x = dec.conv_post(x)
+                if use_tanh:
+                    x = torch.tanh(x)
+                else:
+                    x = torch.clamp(x, min=-1.0, max=1.0)
+            return x
+
+        return _stage
+
+    def _build_stages(self) -> None:
+        import torch
+
+        self._compiled_stages = []
+        for idx in range(self.num_stages):
+            fn = self._make_stage_fn(idx)
+            if self.optimize and torch.cuda.is_available():
+                fn = torch.compile(fn, mode="reduce-overhead")
+            self._compiled_stages.append(fn)
+
+    def clear(self) -> None:
+        self._build_stages()
+
+    def prepare_window_step(self, latent_patch: Any, stream_state: Any) -> Any:
+        """Execute lightweight post_proj + SLSTM + sliding window update (<0.6 ms)."""
+        import torch
+
+        vi = self.vocoder_inference
+        with torch.no_grad(), torch.autocast(enabled=False, device_type="cuda"):
+            latents = latent_patch.transpose(1, 2)
+            decoder_input, stream_state.lstm_hidden = vi._decode_stream_latents(
+                latents, stream_state.lstm_hidden
+            )
+            dec_st = stream_state.decoder
+            valid_frames = min(dec_st.total_frames, dec_st.window.size(-1))
+            dec_st.window = vi._append_stream_decoder_input_tensor(
+                decoder_input,
+                dec_st.window,
+                dec_st.window.new_tensor(valid_frames, dtype=torch.int64),
+            )
+            dec_st.total_frames += int(latents.size(-1))
+            decoder_dtype = next(self.decoder.conv_pre.parameters()).dtype
+            win = dec_st.window
+            if win.dtype != decoder_dtype:
+                win = win.to(dtype=decoder_dtype)
+            return win
+
+    def run_stage(self, stage_idx: int, x: Any) -> Any:
+        """Execute ONE BigVGAN upsample stage (stage_idx in 0..num_stages-1)."""
+        import torch
+
+        with torch.no_grad(), torch.autocast(enabled=False, device_type="cuda"):
+            out = self._compiled_stages[stage_idx](x)
+            # Clone output when compiled with CUDAGraphs so subsequent stages/runs never alias buffers.
+            return out.clone() if self.optimize else out
+
+    def slice_audio(self, audio_window: Any, stream_state: Any, *, final: bool = False) -> Any:
+        import torch
+
+        with torch.no_grad(), torch.autocast(enabled=False, device_type="cuda"):
+            return self.vocoder_inference._slice_stream_audio_window(
+                audio_window, stream_state, final=final
+            )
+
+
+@dataclass(frozen=True)
+class MicroQuantumResult:
+    """Result of executing ONE cooperative <=8 ms TTS GPU micro-quantum."""
+
+    stage_name: str
+    patch_index: int
+    gpu_wall_ms: float
+    host_wall_ms: float
+    pcm_48k: np.ndarray | None = None
+    trimmed_silence_samples: int = 0
+    done: bool = False
+
+
+class CooperativeMicroQuantumStepper:
+    """Cooperative B_max <= 8 ms micro-quantum driver for a single GPU owner.
+
+    Decomposes every dots patch decode and finish_text() tail into atomic <=8 ms GPU quanta:
+      - llm_text_tok (1 token at a time, ~6.2 ms @ max_seq=512..1024)
+      - dit_decode (2-step sCM DiT, ~3.8 ms)
+      - patch_encoder (~1.6 ms)
+      - llm_audio_feedback (~6.2 ms)
+      - vocoder_pre_lstm (~0.5 ms)
+      - vocoder_stage_0..5 (~3.3-5.1 ms each in FP16!)
+    Between every step_one_quantum() call, the single GPU owner can immediately preempt
+    for an upcoming 30 Hz video render + NVENC deadline.
+    """
+
+    def __init__(
+        self,
+        backend: "DotsNativeBackend",
+        session: Any,
+        token_ids: list[int],
+        *,
+        trim_leading_silence: bool = True,
+        trim_silence_threshold_dbfs: float = -55.0,
+    ) -> None:
+        self._backend = backend
+        self._session = session
+        self._model = session.model
+        self._split_vocoder = backend.get_split_vocoder()
+        self._trimmer: AdaptiveLeadingSilenceTrimmer | None = (
+            AdaptiveLeadingSilenceTrimmer(
+                sample_rate=backend.sample_rate,
+                threshold_dbfs=trim_silence_threshold_dbfs,
+            )
+            if trim_leading_silence
+            else None
+        )
+        self._tokens = [int(t) for t in token_ids]
+        self._cancelled = False
+        self._done = False
+        self._next_stage_name: str = "llm_text_tok"
+        self._llm_stage_est_ms: float = (
+            6.8 if int(getattr(self._model, "_llm_max_sequence_length", 2048)) <= 512 else 8.2
+        )
+        self._stage_estimates_ms: dict[str, float] = {
+            "llm_text_tok": self._llm_stage_est_ms,
+            "dit_decode": 4.2,
+            "patch_encoder": 2.2,
+            "llm_audio": self._llm_stage_est_ms,
+            "vocoder_pre": 1.2,
+            "vocoder_s0": 4.2,
+            "vocoder_s1": 4.2,
+            "vocoder_s2": 5.2,
+            "vocoder_s3": 6.0,
+            "vocoder_s4": 5.0,
+            "vocoder_s5": 5.0,
+            "vocoder_flush_s0": 4.2,
+            "vocoder_flush_s1": 4.2,
+            "vocoder_flush_s2": 5.2,
+            "vocoder_flush_s3": 6.0,
+            "vocoder_flush_s4": 5.0,
+            "vocoder_flush_s5": 5.0,
+            "done": 0.0,
+        }
+        self._gen = self._build_quantum_generator()
+
+    @property
+    def is_done(self) -> bool:
+        return self._done or self._cancelled
+
+    @property
+    def next_stage_name(self) -> str:
+        return "done" if self.is_done else self._next_stage_name
+
+    def next_stage_estimate_ms(self) -> float:
+        """Return a conservative upper-bound duration (ms) for the next cooperative quantum."""
+        if self.is_done:
+            return 0.0
+        return float(self._stage_estimates_ms.get(self._next_stage_name, self._llm_stage_est_ms))
+
+    @property
+    def trimmed_leading_silence_samples(self) -> int:
+        return 0 if self._trimmer is None else self._trimmer.trimmed_samples
+
+    def cancel(self) -> dict[str, Any]:
+        """Cancel immediately between quanta WITHOUT draining finish_text()."""
+        if self._cancelled:
+            return {"already_cancelled": True}
+        self._cancelled = True
+        self._done = True
+        try:
+            self._gen.close()
+        except Exception:
+            pass
+        return self._backend.abort_session(self._session)
+
+    def step_one_quantum(self) -> MicroQuantumResult:
+        """Execute exactly ONE <=8 ms GPU micro-quantum and return immediately."""
+        if self._done or self._cancelled:
+            return MicroQuantumResult(
+                stage_name="done",
+                patch_index=int(getattr(self._session, "_decoded_patch_count", 0)),
+                gpu_wall_ms=0.0,
+                host_wall_ms=0.0,
+                done=True,
+            )
+        try:
+            res = next(self._gen)
+            if res.done:
+                self._done = True
+            return res
+        except StopIteration:
+            self._done = True
+            return MicroQuantumResult(
+                stage_name="done",
+                patch_index=int(getattr(self._session, "_decoded_patch_count", 0)),
+                gpu_wall_ms=0.0,
+                host_wall_ms=0.0,
+                done=True,
+            )
+
+    def _run_timed_gpu_quantum(self, fn: Callable[[], Any]) -> tuple[Any, float, float]:
+        import torch
+
+        t0 = monotonic_ns()
+        if torch.cuda.is_available():
+            ev0 = torch.cuda.Event(enable_timing=True)
+            ev1 = torch.cuda.Event(enable_timing=True)
+            ev0.record()
+            out = fn()
+            ev1.record()
+            ev1.synchronize()
+            gpu_ms = float(ev0.elapsed_time(ev1))
+        else:
+            out = fn()
+            gpu_ms = (monotonic_ns() - t0) / 1e6
+        host_ms = (monotonic_ns() - t0) / 1e6
+        return out, gpu_ms, host_ms
+
+    def _emit_pcm_tensor(self, audio_chunk: Any) -> tuple[np.ndarray | None, int]:
+        arrays = _normalize_pcm_output(audio_chunk)
+        if not arrays:
+            return None, 0
+        arr = arrays[0] if len(arrays) == 1 else np.concatenate(arrays)
+        if self._trimmer is not None:
+            arr, trimmed = self._trimmer.process(arr)
+            return (arr if len(arr) > 0 else None), trimmed
+        return (arr if len(arr) > 0 else None), 0
+
+    def _build_quantum_generator(self) -> Iterator[MicroQuantumResult]:
+        import torch
+
+        sess = self._session
+        model = self._model
+        svoc = self._split_vocoder
+        llm_inf = model._get_llm_inference()
+        pe_inf = model._get_patch_encoder_inference()
+
+        def _yield_consume_text_tokens(
+            token_list: list[int],
+            patch_idx: int,
+            *,
+            next_after: str = "dit_decode",
+        ) -> Iterator[MicroQuantumResult]:
+            for idx, tok_id in enumerate(token_list):
+                if self._cancelled:
+                    return
+                is_last = idx == len(token_list) - 1
+                sched = torch.tensor([[int(tok_id)]], dtype=torch.long, device=sess.device)
+
+                def _step_one_tok(sc: Any = sched, append_hidden: bool = is_last) -> None:
+                    with torch.no_grad(), torch.autocast(
+                        device_type=sess.device.type,
+                        dtype=sess._dtype,
+                        enabled=sess._use_amp,
+                    ):
+                        _, sess._state.llm_hiddens, _ = llm_inf.step(
+                            sess._state.llm_state,
+                            input_ids=sc,
+                            request_logits=False,
+                            compile_static=True,
+                            optimize=model._optimize_enabled,
+                            max_sequence_length=model._llm_max_sequence_length,
+                        )
+                        if append_hidden:
+                            model._append_hidden_chunk(sess._state, sess._state.llm_hiddens)
+
+                _, g_ms, h_ms = self._run_timed_gpu_quantum(_step_one_tok)
+                self._next_stage_name = next_after if is_last else "llm_text_tok"
+                yield MicroQuantumResult(
+                    stage_name="llm_text_tok",
+                    patch_index=patch_idx,
+                    gpu_wall_ms=g_ms,
+                    host_wall_ms=h_ms,
+                )
+
+        def _yield_decode_patch(patch_idx: int, *, continue_audio_span: bool) -> Iterator[MicroQuantumResult]:
+            if self._cancelled:
+                return
+            stop_after = False
+            if sess._text_finished:
+                stop_after = bool(
+                    model._should_stop_after_current_audio(
+                        sess._state, eos_threshold=sess.eos_threshold
+                    )
+                )
+
+            # Quantum A: 2-step sCM DiT decode (~3.8 ms)
+            def _do_dit() -> Any:
+                with torch.no_grad(), torch.autocast(
+                    device_type=sess.device.type,
+                    dtype=sess._dtype,
+                    enabled=sess._use_amp,
+                ):
+                    ap = model._decode_next_audio(
+                        sess._state,
+                        g_cond=sess._g_cond,
+                        ode_method=sess.ode_method,
+                        num_steps=sess.num_steps,
+                        guidance_scale=sess.guidance_scale,
+                    )
+                    if sess._decoded_patch_count < sess._initial_silence_audio_tokens:
+                        ap = sess._get_initial_silence_audio_patch(sess._decoded_patch_count, ap)
+                    return ap
+
+            audio_patch, g_ms, h_ms = self._run_timed_gpu_quantum(_do_dit)
+            self._next_stage_name = "patch_encoder"
+            yield MicroQuantumResult(
+                stage_name="dit_decode",
+                patch_index=patch_idx,
+                gpu_wall_ms=g_ms,
+                host_wall_ms=h_ms,
+            )
+            if self._cancelled:
+                return
+
+            # Quantum B: Patch encoder + FM history append (~1.6 ms)
+            def _do_patch_enc() -> Any:
+                with torch.no_grad(), torch.autocast(
+                    device_type=sess.device.type,
+                    dtype=sess._dtype,
+                    enabled=sess._use_amp,
+                ):
+                    ap_llm = model._prepare_patch_encoder_input(audio_patch, already_normalized=True)
+                    model._append_history_chunk(sess._state, audio_patch)
+                    st_dt = (
+                        sess._state.fm_sequence.dtype
+                        if sess._state.fm_sequence is not None
+                        else ap_llm.dtype
+                    )
+                    emb, sess._state.patch_encoder_state = pe_inf.decode_patch_with_state(
+                        ap_llm,
+                        sess._state.patch_encoder_state,
+                        optimize=model._optimize_enabled,
+                        bucket_resolver=model._resolve_generate_length_bucket,
+                        dtype=st_dt,
+                    )
+                    return emb
+
+            llm_emb, g_ms, h_ms = self._run_timed_gpu_quantum(_do_patch_enc)
+            self._next_stage_name = "llm_audio"
+            yield MicroQuantumResult(
+                stage_name="patch_encoder",
+                patch_index=patch_idx,
+                gpu_wall_ms=g_ms,
+                host_wall_ms=h_ms,
+            )
+            if self._cancelled:
+                return
+
+            # Quantum C: 1-token LLM audio feedback (~6.2 ms)
+            def _do_llm_audio() -> Any:
+                with torch.no_grad(), torch.autocast(
+                    device_type=sess.device.type,
+                    dtype=sess._dtype,
+                    enabled=sess._use_amp,
+                ):
+                    _, sess._state.llm_hiddens, _ = llm_inf.step(
+                        sess._state.llm_state,
+                        inputs_embeds=llm_emb,
+                        request_logits=False,
+                        compile_static=True,
+                        optimize=model._optimize_enabled,
+                        max_sequence_length=model._llm_max_sequence_length,
+                    )
+                    if continue_audio_span:
+                        model._append_hidden_chunk(sess._state, sess._state.llm_hiddens)
+                    sess._decoded_patch_count += 1
+                    return model.core.io_helper.denormalize(audio_patch)
+
+            latent_patch, g_ms, h_ms = self._run_timed_gpu_quantum(_do_llm_audio)
+            self._next_stage_name = "vocoder_pre"
+            yield MicroQuantumResult(
+                stage_name="llm_audio",
+                patch_index=patch_idx,
+                gpu_wall_ms=g_ms,
+                host_wall_ms=h_ms,
+            )
+            if self._cancelled:
+                return
+
+            # Quantum D: Vocoder pre-LSTM + sliding window update (~0.5 ms)
+            x_cur, g_ms, h_ms = self._run_timed_gpu_quantum(
+                lambda: svoc.prepare_window_step(latent_patch, sess._vocoder_state)
+            )
+            self._next_stage_name = "vocoder_s0"
+            yield MicroQuantumResult(
+                stage_name="vocoder_pre",
+                patch_index=patch_idx,
+                gpu_wall_ms=g_ms,
+                host_wall_ms=h_ms,
+            )
+            if self._cancelled:
+                return
+
+            # Quanta E0..E5: 6 BigVGAN upsample stages (~3.3-5.1 ms each!)
+            for st_idx in range(svoc.num_stages):
+                if self._cancelled:
+                    return
+                x_cur, g_ms, h_ms = self._run_timed_gpu_quantum(
+                    lambda s_i=st_idx, cur=x_cur: svoc.run_stage(s_i, cur)
+                )
+                pcm_out: np.ndarray | None = None
+                trimmed_now = 0
+                if st_idx == svoc.num_stages - 1:
+                    audio_chunk = svoc.slice_audio(x_cur, sess._vocoder_state, final=False)
+                    if stop_after:
+                        sess._state.end_flag = True
+                    if audio_chunk is not None and audio_chunk.size(-1) > 0:
+                        pcm_out, trimmed_now = self._emit_pcm_tensor(audio_chunk)
+                    if sess._state.end_flag or sess._decoded_patch_count >= sess.max_generate_length:
+                        self._next_stage_name = "vocoder_flush_s0"
+                    elif sess._text_finished:
+                        self._next_stage_name = "dit_decode"
+                    else:
+                        self._next_stage_name = "llm_text_tok"
+                else:
+                    self._next_stage_name = f"vocoder_s{st_idx + 1}"
+                yield MicroQuantumResult(
+                    stage_name=f"vocoder_s{st_idx}",
+                    patch_index=patch_idx,
+                    gpu_wall_ms=g_ms,
+                    host_wall_ms=h_ms,
+                    pcm_48k=pcm_out,
+                    trimmed_silence_samples=trimmed_now,
+                )
+
+        # 1. Stream all input text tokens following exact dots interleave quota schedule
+        for tid in self._tokens:
+            if self._cancelled or sess._state.end_flag:
+                break
+            sess._text_token_buffer.append(int(tid))
+            quota = interleave_text_quota(
+                sess._decoded_patch_count,
+                interleave_mode=sess.interleave_mode,
+                initial_lookahead=sess.initial_lookahead,
+                ta_per_tta=sess.ta_per_tta,
+                warmup_ta=sess.warmup_ta,
+            )
+            if len(sess._text_token_buffer) < quota:
+                continue
+            chunk_token_ids = sess._pop_text_chunk(quota)
+            p_idx = int(sess._decoded_patch_count)
+            yield from _yield_consume_text_tokens(chunk_token_ids, p_idx)
+            yield from _yield_decode_patch(p_idx, continue_audio_span=False)
+
+        if self._cancelled:
+            return
+
+        # 2. Finish text (consume remaining buffered text + text_cond_end_id + decode tail patches)
+        if not sess._state.end_flag:
+            if not sess._text_finished:
+                text_end_chunk = [
+                    *sess._text_token_buffer,
+                    model.core.text_cond_end_id,
+                ]
+                sess._text_token_buffer.clear()
+                if not sess._started:
+                    text_end_chunk = [*sess._pending_token_ids, *text_end_chunk]
+                    sess._pending_token_ids.clear()
+                    sess._started = True
+                yield from _yield_consume_text_tokens(text_end_chunk, int(sess._decoded_patch_count))
+                sess._text_finished = True
+
+            while not sess._state.end_flag and not self._cancelled:
+                if sess._decoded_patch_count >= sess.max_generate_length:
+                    break
+                yield from _yield_decode_patch(int(sess._decoded_patch_count), continue_audio_span=True)
+        else:
+            sess._text_finished = True
+
+        if self._cancelled:
+            return
+
+        # 3. Final vocoder lookahead flush (split across the same 6 <=6 ms stages!)
+        dec_dtype = next(svoc.decoder.conv_pre.parameters()).dtype
+        x_flush = sess._vocoder_state.decoder.window
+        if x_flush.dtype != dec_dtype:
+            x_flush = x_flush.to(dtype=dec_dtype)
+        final_p_idx = int(sess._decoded_patch_count)
+        for st_idx in range(svoc.num_stages):
+            if self._cancelled:
+                return
+            x_flush, g_ms, h_ms = self._run_timed_gpu_quantum(
+                lambda s_i=st_idx, cur=x_flush: svoc.run_stage(s_i, cur)
+            )
+            pcm_out = None
+            trimmed_now = 0
+            is_final_stage = st_idx == svoc.num_stages - 1
+            if is_final_stage:
+                tail_chunk = svoc.slice_audio(x_flush, sess._vocoder_state, final=True)
+                sess._closed = True
+                if tail_chunk is not None and tail_chunk.size(-1) > 0:
+                    pcm_out, trimmed_now = self._emit_pcm_tensor(tail_chunk)
+                if self._trimmer is not None:
+                    flushed, f_trim = self._trimmer.flush()
+                    trimmed_now += f_trim
+                    if len(flushed) > 0:
+                        pcm_out = flushed if pcm_out is None else np.concatenate([pcm_out, flushed])
+                self._backend.release_completed_session(sess)
+                self._next_stage_name = "done"
+            else:
+                self._next_stage_name = f"vocoder_flush_s{st_idx + 1}"
+            yield MicroQuantumResult(
+                stage_name=f"vocoder_flush_s{st_idx}",
+                patch_index=final_p_idx,
+                gpu_wall_ms=g_ms,
+                host_wall_ms=h_ms,
+                pcm_48k=pcm_out,
+                trimmed_silence_samples=trimmed_now,
+                done=is_final_stage,
+            )
+
+
 class DotsNativeBackend:
     """Real native incremental adapter wrapping pinned DotsTtsRuntimeDoubleStreaming."""
 
@@ -810,12 +1854,20 @@ class DotsNativeBackend:
         *,
         dots_src_dir: Path | str | None = None,
         precision: str = "bfloat16",
+        vocoder_precision: str = "float32",
         optimize: bool = False,
         max_generate_length: int = 500,
         max_sequence_length: int = 2048,
         warmup_on_optimize: bool = False,
+        enable_prompt_kv_cache: bool = False,
+        preconsume_prompt_pending: bool = True,
         seed: int = 42,
     ) -> None:
+        if vocoder_precision not in ("float32", "float16", "bfloat16"):
+            raise ValueError(
+                f"Unsupported vocoder_precision={vocoder_precision!r}; "
+                "expected 'float32', 'float16', or 'bfloat16'."
+            )
         self.model_dir = Path(model_dir).expanduser().resolve()
         self.dots_src_dir = (
             Path(dots_src_dir).expanduser().resolve()
@@ -823,10 +1875,19 @@ class DotsNativeBackend:
             else DOTS_DEFAULT_LOCAL_SOURCE.resolve()
         )
         self.precision = precision
+        self.vocoder_precision = vocoder_precision
         self.optimize = bool(optimize)
         self.max_generate_length = int(max_generate_length)
         self.max_sequence_length = int(max_sequence_length)
+        self.enable_prompt_kv_cache = bool(enable_prompt_kv_cache)
+        self.preconsume_prompt_pending = bool(preconsume_prompt_pending)
         self.seed = int(seed)
+        self._prompt_kv_snapshots: dict[tuple[Any, ...], PromptKVSnapshot] = {}
+        self._reusable_dit_cache_pool: dict[tuple[Any, ...], Any] = {}
+        self._reusable_pe_cache_pool: dict[tuple[Any, ...], Any] = {}
+        self._split_vocoder: SplitBigVGANDecoder | None = None
+        self.last_session_kv_cache_hit: bool = False
+        self.last_session_start_ms: float = 0.0
 
         self.backend_name = "dots_native_double_streaming"
         self.trace_kind: TraceKind = "measured_model"
@@ -868,6 +1929,12 @@ class DotsNativeBackend:
                 warmup_on_optimize=warmup_on_optimize,
             )
         if torch.cuda.is_available():
+            if self.vocoder_precision == "float16":
+                self._runtime.model.vocoder.decoder.to(dtype=torch.float16)
+                self._runtime.model._get_vocoder_inference().clear()
+            elif self.vocoder_precision == "bfloat16":
+                self._runtime.model.vocoder.decoder.to(dtype=torch.bfloat16)
+                self._runtime.model._get_vocoder_inference().clear()
             torch.cuda.synchronize()
         self.load_elapsed_ms = (monotonic_ns() - load_start_ns) / 1e6
 
@@ -882,6 +1949,49 @@ class DotsNativeBackend:
     def device(self) -> str:
         return str(self._runtime.device)
 
+    def get_split_vocoder(self) -> SplitBigVGANDecoder:
+        """Return (lazily built) 6-stage compiled BigVGAN decoder for <=6.5 ms micro-quanta."""
+        if self._split_vocoder is None:
+            self._split_vocoder = SplitBigVGANDecoder(
+                self._runtime.model._get_vocoder_inference(),
+                optimize=self.optimize,
+            )
+        return self._split_vocoder
+
+    def create_micro_quantum_stepper(
+        self,
+        *,
+        text: str,
+        prompt_audio_path: str | None = None,
+        prompt_text: str | None = None,
+        template_name: str = "tts_interleave_pair",
+        speaker_scale: float = 1.5,
+        eos_threshold: float = 0.8,
+        initial_silence_audio_tokens: int | None = None,
+        trim_leading_silence: bool = True,
+        trim_silence_threshold_dbfs: float = -55.0,
+    ) -> CooperativeMicroQuantumStepper:
+        """Start a KV-cached session wrapped in a cooperative <=8 ms micro-quantum stepper."""
+        session = self.start_session(
+            prompt_audio_path=prompt_audio_path,
+            prompt_text=prompt_text,
+            template_name=template_name,
+            speaker_scale=speaker_scale,
+            eos_threshold=eos_threshold,
+            initial_silence_audio_tokens=initial_silence_audio_tokens,
+        )
+        tokens = [int(t) for t in self.tokenizer.encode(text, add_special_tokens=False)]
+        return CooperativeMicroQuantumStepper(
+            self,
+            session,
+            tokens,
+            trim_leading_silence=trim_leading_silence,
+            trim_silence_threshold_dbfs=trim_silence_threshold_dbfs,
+        )
+
+    def clear_prompt_kv_cache(self) -> None:
+        self._prompt_kv_snapshots.clear()
+
     def start_session(
         self,
         *,
@@ -894,8 +2004,76 @@ class DotsNativeBackend:
     ) -> DotsNativeSessionProtocol:
         import torch
 
+        t_start = monotonic_ns()
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
+
+        normalized_prompt_text = self._runtime._process_prompt_text(prompt_text)
+        effective_template = (
+            "tts_interleave_pair"
+            if (template_name == "tts_interleave" and prompt_audio_path is not None and normalized_prompt_text)
+            else template_name
+        )
+
+        if (
+            self.enable_prompt_kv_cache
+            and effective_template == "tts_interleave_pair"
+            and prompt_audio_path is not None
+            and normalized_prompt_text
+        ):
+            resolved_audio = str(Path(prompt_audio_path).expanduser().resolve())
+            cache_key = (
+                resolved_audio,
+                normalized_prompt_text,
+                effective_template,
+                float(speaker_scale),
+                float(eos_threshold),
+                initial_silence_audio_tokens,
+                self.precision,
+                self.optimize,
+                self.max_generate_length,
+                self.max_sequence_length,
+                self.preconsume_prompt_pending,
+            )
+            snap = self._prompt_kv_snapshots.get(cache_key)
+            if snap is not None:
+                session = _restore_session_from_kv_snapshot(
+                    self._runtime,
+                    snap,
+                    reusable_dit_cache_pool=self._reusable_dit_cache_pool,
+                    reusable_pe_cache_pool=self._reusable_pe_cache_pool,
+                )
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                self.last_session_kv_cache_hit = True
+                self.last_session_start_ms = (monotonic_ns() - t_start) / 1e6
+                return session
+
+            # Cache miss: run _prefill_pair_prompt once and snapshot immutable post-prompt KV state.
+            session = self._runtime.start_double_streaming(
+                prompt_audio_path=prompt_audio_path,
+                prompt_text=prompt_text,
+                template_name=template_name,
+                speaker_scale=speaker_scale,
+                eos_threshold=eos_threshold,
+                initial_silence_audio_tokens=initial_silence_audio_tokens,
+            )
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            build_ms = (monotonic_ns() - t_start) / 1e6
+            snap = _snapshot_double_streaming_session(
+                session,
+                cache_key=cache_key,
+                preconsume_pending=self.preconsume_prompt_pending,
+                build_ms=build_ms,
+            )
+            self._prompt_kv_snapshots[cache_key] = snap
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            self.last_session_kv_cache_hit = False
+            self.last_session_start_ms = (monotonic_ns() - t_start) / 1e6
+            return session
+
         session = self._runtime.start_double_streaming(
             prompt_audio_path=prompt_audio_path,
             prompt_text=prompt_text,
@@ -906,6 +2084,8 @@ class DotsNativeBackend:
         )
         if torch.cuda.is_available():
             torch.cuda.synchronize()
+        self.last_session_kv_cache_hit = False
+        self.last_session_start_ms = (monotonic_ns() - t_start) / 1e6
         return session
 
     def abort_session(self, session: DotsNativeSessionProtocol) -> dict[str, Any]:
@@ -1334,6 +2514,12 @@ class UtteranceSummary:
     resources_before: dict[str, Any]
     resources_peak: dict[str, Any]
     resources_after: dict[str, Any]
+    trimmed_leading_silence_samples_48k: int = 0
+    trimmed_leading_silence_ms: float = 0.0
+    prompt_kv_cache_hit: bool = False
+    vocoder_precision: str = "float32"
+    decode_launch_ms_samples: list[float] = field(default_factory=list)
+    decode_gpu_wall_ms_samples: list[float] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1384,6 +2570,8 @@ class DotsIncrementalUtterance:
         trace_writer: JsonlTraceWriter | None = None,
         on_audio: Callable[[AudioSpan], None] | None = None,
         onset_detector: SpeechOnsetDetector | None = None,
+        trim_leading_silence: bool = False,
+        trim_silence_threshold_dbfs: float = -55.0,
     ) -> None:
         self._backend = backend
         self._clock = clock
@@ -1436,7 +2624,25 @@ class DotsIncrementalUtterance:
         self._onset = onset_detector or SpeechOnsetDetector(
             sample_rate=target_sample_rate
         )
+        self._trimmer: AdaptiveLeadingSilenceTrimmer | None = (
+            AdaptiveLeadingSilenceTrimmer(
+                sample_rate=target_sample_rate,
+                threshold_dbfs=trim_silence_threshold_dbfs,
+            )
+            if trim_leading_silence
+            else None
+        )
         self._text_feeder: IncrementalTextFeeder | None = None
+        self._prompt_kv_cache_hit: bool = bool(
+            getattr(self._backend, "last_session_kv_cache_hit", False)
+        )
+        self._vocoder_precision: str = str(
+            getattr(self._backend, "vocoder_precision", "float32")
+        )
+        self._decode_launch_ms_samples: list[float] = []
+        self._decode_gpu_wall_ms_samples: list[float] = []
+        self._gpu_compute_spans_ns: list[tuple[int, int]] = []
+        self._trimmed_leading_silence_samples_48k: int = 0
 
         self._tokens_pushed: int = 0
         self._first_token_ns: int | None = None
@@ -1606,6 +2812,25 @@ class DotsIncrementalUtterance:
         pcm_48k = self._resampler.process(source_pcm)
         if len(pcm_48k) == 0:
             return None
+        if self._trimmer is not None:
+            pcm_48k, trimmed_now = self._trimmer.process(pcm_48k)
+            if trimmed_now > 0:
+                self._trimmed_leading_silence_samples_48k += trimmed_now
+                self._emit_trace(
+                    event="leading_silence_trimmed",
+                    source_sample_start=src_start,
+                    source_sample_end=src_end,
+                    valid_samples=0,
+                    kind="initial_silence",
+                    detail={
+                        "trimmed_samples_48k": trimmed_now,
+                        "cumulative_trimmed_samples_48k": self._trimmed_leading_silence_samples_48k,
+                        "threshold_dbfs": self._trimmer.threshold_dbfs,
+                        "patch_index": patch_index,
+                    },
+                )
+            if len(pcm_48k) == 0:
+                return None
         return self._emit_target_pcm(
             pcm_48k,
             valid_samples=len(pcm_48k),
@@ -1769,9 +2994,29 @@ class DotsIncrementalUtterance:
         )
         expects_decode = self._pending_quota_tokens >= next_quota
 
+        # Bracket CUDA decode + host normalization/synchronization accurately so service_ns
+        # never stops before _normalize_pcm_output()'s blocking .cpu().numpy() (FEASIBILITY.md §3.4).
+        use_cuda_events = False
+        ev_start: Any = None
+        ev_end: Any = None
+        if expects_decode and self._backend.trace_kind == "measured_model":
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    use_cuda_events = True
+                    ev_start = torch.cuda.Event(enable_timing=True)
+                    ev_end = torch.cuda.Event(enable_timing=True)
+                    ev_start.record()
+            except Exception:
+                use_cuda_events = False
+
         t0 = monotonic_ns()
         raw_out = self._native.push_text_token(tid)
-        service_ns = monotonic_ns() - t0
+        launch_ns = max(0, monotonic_ns() - t0)
+
+        if use_cuda_events and ev_end is not None:
+            ev_end.record()
 
         patch_idx: int | None = None
         if expects_decode:
@@ -1780,6 +3025,19 @@ class DotsIncrementalUtterance:
             self._pending_quota_tokens -= next_quota
 
         arrays = _normalize_pcm_output(raw_out)
+        if use_cuda_events and ev_end is not None and ev_start is not None:
+            ev_end.synchronize()
+            gpu_wall_ns = max(0, int(round(float(ev_start.elapsed_time(ev_end)) * 1e6)))
+        else:
+            gpu_wall_ns = max(0, monotonic_ns() - t0)
+
+        t_done = monotonic_ns()
+        service_ns = max(launch_ns, t_done - t0)
+        if expects_decode:
+            self._decode_launch_ms_samples.append(round(launch_ns / 1e6, 3))
+            self._decode_gpu_wall_ms_samples.append(round(gpu_wall_ns / 1e6, 3))
+            if t_done > t0:
+                self._gpu_compute_spans_ns.append((t0, t_done))
         if expects_decode and not arrays:
             self._empty_vocoder_returns += 1
 
@@ -1791,6 +3049,9 @@ class DotsIncrementalUtterance:
                 "token_id": tid,
                 "expects_decode": expects_decode,
                 "patch_index": patch_idx,
+                "launch_ns": launch_ns,
+                "gpu_wall_ns": gpu_wall_ns,
+                "wall_service_ns": service_ns,
                 "returned_chunks": len(arrays),
                 "returned_source_samples": sum(len(a) for a in arrays),
                 "empty_vocoder_return": bool(expects_decode and not arrays),
@@ -1871,14 +3132,22 @@ class DotsIncrementalUtterance:
             detail={"tokens_pushed": self._tokens_pushed, "decoded_patches": self._decoded_patches},
         )
 
-        stream = self._native.finish_text()
+        stream = iter(self._native.finish_text())
         try:
-            for raw_chunk in stream:
+            while True:
+                t_c0 = monotonic_ns()
+                try:
+                    raw_chunk = next(stream)
+                except StopIteration:
+                    break
                 if self._cancelled or not self._clock.is_epoch_current(self.epoch):
                     # Cancel fired mid-drain: stop immediately without draining remaining chunks.
                     self._accept_or_reject_epoch(self.epoch, source="finish_text_mid_cancel")
                     break
                 arrays = _normalize_pcm_output(raw_chunk)
+                t_c1 = monotonic_ns()
+                if t_c1 > t_c0:
+                    self._gpu_compute_spans_ns.append((t_c0, t_c1))
                 for arr in arrays:
                     span = self._ingest_source_pcm(
                         arr,
@@ -1905,6 +3174,19 @@ class DotsIncrementalUtterance:
 
         # Flush stateful resampler tail on normal EOF.
         tail_pcm, tail_valid = self._resampler.flush()
+        if self._trimmer is not None:
+            if len(tail_pcm) > 0:
+                tail_pcm, trim_t = self._trimmer.process(tail_pcm)
+                self._trimmed_leading_silence_samples_48k += trim_t
+            flushed_tail, trim_f = self._trimmer.flush()
+            self._trimmed_leading_silence_samples_48k += trim_f
+            if len(flushed_tail) > 0:
+                tail_pcm = (
+                    flushed_tail
+                    if len(tail_pcm) == 0
+                    else np.concatenate([tail_pcm, flushed_tail])
+                )
+            tail_valid = len(tail_pcm)
         if len(tail_pcm) > 0:
             span = self._emit_target_pcm(
                 tail_pcm,
@@ -2139,4 +3421,19 @@ class DotsIncrementalUtterance:
             resources_before=self._resources_before,
             resources_peak=peak,
             resources_after=resources_after,
+            trimmed_leading_silence_samples_48k=self._trimmed_leading_silence_samples_48k,
+            trimmed_leading_silence_ms=round(
+                samples_to_ms(self._trimmed_leading_silence_samples_48k, self._clock.sample_rate),
+                3,
+            ),
+            prompt_kv_cache_hit=self._prompt_kv_cache_hit,
+            vocoder_precision=self._vocoder_precision,
+            decode_launch_ms_samples=list(self._decode_launch_ms_samples),
+            decode_gpu_wall_ms_samples=list(self._decode_gpu_wall_ms_samples),
         )
+
+    def drain_gpu_compute_spans_ns(self) -> list[tuple[int, int]]:
+        """Return and clear measured CUDA-bracketed GPU compute spans for this utterance."""
+        spans = list(self._gpu_compute_spans_ns)
+        self._gpu_compute_spans_ns.clear()
+        return spans

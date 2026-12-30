@@ -22,8 +22,13 @@ PCM_CHANNELS: int = 1
 PCM_SAMPLE_WIDTH_BYTES: int = 2  # signed 16-bit little-endian (<i2)
 PCM_TICK_SAMPLES_30HZ: int = 1_600  # 33.33 ms at 48 kHz
 
-# V3_ONE_AVATAR_PLAN.md §3.1: cap prepared upstream buffer at 640 ms (30,720 samples = 61,440 B).
-DEFAULT_MAX_BUFFERED_SAMPLES: int = 30_720
+# Stage 1A (FEASIBILITY.md §3.1/§7): collapse the legacy 2x640ms (1,280 ms) double-buffer
+# into a single bounded 160-320 ms prepared queue with <=40 ms irreversible sender exposure.
+# Voice IPC credit is capped to one 160 ms nominal dots patch (7,680 samples = 15,360 B)
+# so Session owns the single bounded prepared queue (<=320 ms total across Voice + Session).
+DEFAULT_MAX_BUFFERED_SAMPLES: int = 7_680  # 160 ms single-patch IPC handoff cap
+DEFAULT_UNIFIED_PREPARED_SAMPLES: int = 15_360  # 320 ms unified prepared ceiling
+DEFAULT_MAX_IRREVERSIBLE_SENDER_SAMPLES: int = 1_920  # 40 ms irreversible sender exposure cap
 DEFAULT_MAX_FRAME_SAMPLES: int = 7_680  # 160 ms nominal dots patch (15,360 B)
 
 # ---------------------------------------------------------------------------

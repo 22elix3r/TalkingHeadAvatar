@@ -98,6 +98,9 @@ class SessionTelemetry:
     last_underrun: UnderrunRecord | None
     shutdown_duration_ns: int | None
     shutdown_timed_out: bool
+    playout_clock_drift_ppm: float = 0.0
+    capture_clock_drift_ppm: float = 0.0
+    max_irreversible_sender_samples: int = 1_920
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

@@ -72,7 +72,7 @@ def test_binding_signatures_match_live_slice_contract() -> None:
     assert BYTES_PER_TICK == 3_200
     assert len(SILENCE_TICK_PCM) == 3_200
     assert DEFAULT_MAX_UNACKED_TICKS == 6
-    assert DEFAULT_MAX_PCM_QUEUE_SAMPLES == 30_720
+    assert DEFAULT_MAX_PCM_QUEUE_SAMPLES == 15_360
 
 
 def test_missing_or_incomplete_providers_fail_explicitly() -> None:

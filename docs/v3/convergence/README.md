@@ -7,8 +7,8 @@ All six full investigation reports have been reconciled with direct local verifi
 ## Stage status
 
 - **Baseline:** `f305cd8` (V3 live scaffold). The FlashHead Pro counterfactual pixel-teacher path ([`BRANCHED_PERFORMANCE.md`](../BRANCHED_PERFORMANCE.md)) is retired from training supervision.
-- **Stage 1 (active):** Zero-photo Phase-0 falsification sprint (`Tracks 1A–1D`: single-owner GPU micro-quanta + TTS `nsys` profile, Path 4A vs Path 4B CUDA `llama_cpp` + `ECHO` 50-pair duplex gate, `Seamless`/`DualTalk` zero-`.mp4` data & causal articulation pilot, and Photo Bible intake + Oracle-Motion harness).
-- **Stage 2 (waiting on new character reference pack):** Head-to-head Oracle-Motion bake-off between `MS-UV3DGS-Dyadic` and `MSSR-Avatar` (`Gates G1–G6`).
+- **Stage 1 (complete — verified 30 Dec 2026):** All zero-photo Phase-0 tracks (`1A–1D`) plus simultaneous 3-way GPU residency proof (`Path 4B GPU Qwen3-4B` + FP16 6-stage `dots` + 720p30 3DGS/NVENC = `11,551 MiB` NVML, `9.38 ms` p95, `100%` deadlines) completed; see [`DECISION.md` §5](DECISION.md#5-stage-1-measured-gate-decisions-verified-30-december-2026) and [`v3/STATUS.md`](../../../v3/STATUS.md).
+- **Stage 2 (ready — waiting on new character reference pack):** Run `python3 -m v3.character_intake.bible_gate <pack_dir>` then execute the head-to-head Oracle-Motion bake-off between `MS-UV3DGS-Dyadic` and `MSSR-Avatar` (`Gates G1–G6`).
 - **Stage 3 (gated on Stages 1 & 2):** Uncut 10-minute + 30-minute offline LiveKit + Chromium qualification (`TRIALS.md` `S01–S22`).
 
 ---

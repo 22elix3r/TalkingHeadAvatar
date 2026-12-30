@@ -3,11 +3,22 @@
 CPU-safe public exports matching docs/v3/LIVE_SLICE.md at commit ed829ef.
 """
 
-from v3.live_session.clock import EpochPacer, LatencyStats, pts_for_tick, sample_offset_ns, tick_interval_samples
+from v3.live_session.clock import (
+    AudioWorkletDriftServo,
+    CAPTURE_SAMPLE_RATE_HZ,
+    ClockMapping,
+    ClockMappingEstimator,
+    EpochPacer,
+    LatencyStats,
+    pts_for_tick,
+    sample_offset_ns,
+    tick_interval_samples,
+)
 from v3.live_session.contracts import (
     BYTES_PER_SAMPLE,
     BYTES_PER_TICK,
     DEFAULT_CANCEL_RETRY_INTERVAL_S,
+    DEFAULT_MAX_IRREVERSIBLE_SENDER_SAMPLES,
     DEFAULT_MAX_MOTION_SNAPSHOTS,
     DEFAULT_MAX_PCM_QUEUE_SAMPLES,
     DEFAULT_MAX_UNACKED_TICKS,
@@ -35,9 +46,14 @@ from v3.live_session.session import Session
 from v3.live_session.telemetry import ErrorRecord, SessionTelemetry, UnderrunRecord
 
 __all__ = [
+    "AudioWorkletDriftServo",
     "BYTES_PER_SAMPLE",
     "BYTES_PER_TICK",
+    "CAPTURE_SAMPLE_RATE_HZ",
+    "ClockMapping",
+    "ClockMappingEstimator",
     "DEFAULT_CANCEL_RETRY_INTERVAL_S",
+    "DEFAULT_MAX_IRREVERSIBLE_SENDER_SAMPLES",
     "DEFAULT_MAX_MOTION_SNAPSHOTS",
     "DEFAULT_MAX_PCM_QUEUE_SAMPLES",
     "DEFAULT_MAX_UNACKED_TICKS",

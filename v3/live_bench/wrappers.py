@@ -431,7 +431,10 @@ class VoiceUtteranceTrace:
     outcome: str = "running"  # running | eof | cancelled | closed_early | error
     error_type: str | None = None
     cancel_call_ns: int | None = None
+    # Strictly CUDA-event / provider-reported GPU compute spans (NEVER iterator wait windows!).
     active_compute_spans_ns: list[tuple[int, int]] = field(default_factory=list)
+    # Host-side next(inner_iter) wait intervals recorded separately for IPC/queue diagnosis only.
+    iterator_wait_spans_ns: list[tuple[int, int]] = field(default_factory=list)
     chunk_arrivals: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -477,6 +480,13 @@ class VoiceUtteranceTrace:
             "cancel_call_ns": self.cancel_call_ns,
             "cancel_to_stream_exit_ms": cancel_to_exit_ms,
             "active_compute_span_count": len(self.active_compute_spans_ns),
+            "gpu_compute_span_count": len(self.active_compute_spans_ns),
+            "iterator_wait_span_count": len(self.iterator_wait_spans_ns),
+            "compute_span_attribution": (
+                "cuda_event_provider_spans"
+                if self.active_compute_spans_ns
+                else "uninstrumented_iterator_waits_excluded"
+            ),
         }
 
 
@@ -598,7 +608,11 @@ class InstrumentedVoice:
                         ):
                             rec.meaningful_160ms_ns = chunk_ns
                         if chunk_ns > wait_start_ns:
-                            rec.active_compute_spans_ns.append((wait_start_ns, chunk_ns))
+                            # Iterator wait windows (next(inner_iter)) reflect IPC/queue waits and
+                            # can miss post-CMD_CREDIT GPU bursts (FEASIBILITY.md §3.1). Record
+                            # them separately and NEVER conflate them with active GPU compute spans.
+                            rec.iterator_wait_spans_ns.append((wait_start_ns, chunk_ns))
+                        self._collect_provider_gpu_spans_locked(rec)
                         rec.chunk_arrivals.append(
                             {
                                 "monotonic_ns": chunk_ns,
@@ -628,6 +642,7 @@ class InstrumentedVoice:
                 except Exception:
                     pass
             with self._lock:
+                self._collect_provider_gpu_spans_locked(rec)
                 rec.stream_exit_ns = max(rec.stream_enter_ns, exit_ns)
                 if not had_error:
                     if rec.cancel_call_ns is not None:
@@ -696,16 +711,52 @@ class InstrumentedVoice:
                     out.append((rec.stream_enter_ns, end))
             return out
 
+    def _collect_provider_gpu_spans_locked(self, rec: VoiceUtteranceTrace) -> None:
+        """Pull verified provider/CUDA-event GPU execution spans if the inner provider exposes them."""
+        drain_fn = getattr(self._inner, "drain_gpu_compute_spans_ns", None)
+        if not callable(drain_fn):
+            return
+        try:
+            spans = drain_fn(epoch=rec.epoch)
+        except TypeError:
+            try:
+                spans = drain_fn()
+            except Exception:
+                return
+        except Exception:
+            return
+        for span in spans or ():
+            if isinstance(span, (tuple, list)) and len(span) == 2:
+                s0, s1 = int(span[0]), int(span[1])
+                if s1 > s0:
+                    rec.active_compute_spans_ns.append((s0, s1))
+
+    def record_gpu_compute_span(self, *, epoch: int, start_ns: int, end_ns: int) -> None:
+        """Explicitly attach a measured CUDA-event / worker GPU execution interval to an epoch."""
+        s0, s1 = int(start_ns), int(end_ns)
+        if s1 <= s0:
+            return
+        with self._lock:
+            rec = self._utterances_by_epoch.get(int(epoch))
+            if rec is not None:
+                rec.active_compute_spans_ns.append((s0, s1))
+
+    def iterator_wait_spans_ns(self) -> list[tuple[int, int]]:
+        """Return host-side iterator wait spans separately from GPU compute spans."""
+        with self._lock:
+            spans: list[tuple[int, int]] = []
+            for rec in self._utterances:
+                spans.extend(rec.iterator_wait_spans_ns)
+            return spans
+
     def active_tts_compute_spans_ns(self) -> list[tuple[int, int]]:
+        """Return ONLY verified GPU compute spans (never Python iterator wait intervals)."""
         if not self._tracks_tts_compute:
             return []
         with self._lock:
             spans: list[tuple[int, int]] = []
             for rec in self._utterances:
-                if rec.active_compute_spans_ns:
-                    spans.extend(rec.active_compute_spans_ns)
-                elif rec.stream_exit_ns is not None and rec.stream_exit_ns > rec.stream_enter_ns:
-                    spans.append((rec.stream_enter_ns, rec.stream_exit_ns))
+                spans.extend(rec.active_compute_spans_ns)
             return spans
 
     def snapshot_records(self) -> dict[str, Any]:

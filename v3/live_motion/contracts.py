@@ -113,6 +113,16 @@ def validate_control_bounds(
 
 
 @dataclass(frozen=True)
+class AffectState:
+    """Channel B (30 Hz) persistent conversational affect target (survives phonetic interrupts)."""
+
+    cheek: float | None = None
+    spread_affect: float | None = None
+    brow_raise: float | None = None
+    squint_boost: float = 0.0
+
+
+@dataclass(frozen=True)
 class MotionConfig:
     """Bounded configuration for the causal v3.live_motion driver."""
 
@@ -152,13 +162,18 @@ class MotionConfig:
     round_release_tau_s: float = 0.088
     labio_attack_tau_s: float = 0.030
     labio_release_tau_s: float = 0.040
-    interrupt_settle_tau_s: float = 0.044
+    interrupt_settle_tau_s: float = 0.038
+    interrupt_jaw_max_vel_per_s: float = 3.52
 
-    # Prosody & expression bounds
+    # Prosody & Channel B persistent affect bounds
     max_brow_raise: float = 0.38
     max_brow_furrow: float = 0.20
     max_cheek: float = 0.30
     rest_cheek_max: float = 0.12
+    max_affect_cheek: float = 0.85
+    max_affect_spread: float = 0.70
+    affect_attack_tau_s: float = 0.14
+    affect_smile_decay_tau_s: float = 0.185
     accent_refractory_min_s: float = 0.85
     accent_refractory_max_s: float = 1.55
 
@@ -174,13 +189,13 @@ class MotionConfig:
     max_gaze_x_target: float = 0.48
     max_gaze_y_target: float = 0.24
 
-    # Head posture & breathing bounds (stay well inside ±12/±7/±5 deg PoseBounds)
+    # Head posture & breathing bounds (soft-limited inside PoseBounds: ±12/±7/±14 deg default)
     idle_yaw_span_deg: float = 3.8
     idle_pitch_span_deg: float = 2.0
-    idle_roll_span_deg: float = 1.8
+    idle_roll_span_deg: float = 3.2
     speech_yaw_span_deg: float = 6.5
     speech_pitch_span_deg: float = 3.0
-    speech_roll_span_deg: float = 2.6
+    speech_roll_span_deg: float = 5.5
     breath_rate_hz_mean: float = 0.225
     breath_rate_hz_min: float = 0.175
     breath_rate_hz_max: float = 0.275

@@ -26,7 +26,8 @@ TARGET_VRAM_CEILING_MIB: float = 14_080.0
 
 DEFAULT_STARTUP_BUFFER_MS: float = 160.0  # 7,680 samples = 4.8 ticks at 30 Hz (5 ticks buffered)
 DEFAULT_MAX_UNACKED_TICKS: int = 6  # Matches v3.live_session.DEFAULT_MAX_UNACKED_TICKS (200 ms)
-DEFAULT_MAX_PCM_QUEUE_SAMPLES: int = 30_720  # 640 ms prepared PCM cap
+DEFAULT_MAX_PCM_QUEUE_SAMPLES: int = 15_360  # 320 ms unified prepared PCM cap (collapsed from 30,720)
+DEFAULT_MAX_IRREVERSIBLE_SENDER_SAMPLES: int = 1_920  # 40 ms irreversible sender exposure cap
 DEFAULT_STARTUP_LEAD_SAMPLES: int = SAMPLES_PER_TICK  # 1 tick (33.33 ms) session startup lead
 DEFAULT_GPU_SAMPLE_INTERVAL_MS: int = 100
 

@@ -19,13 +19,23 @@ OUTPUT_WIDTH = 1280
 OUTPUT_HEIGHT = 720
 
 # Canonical ordered semantic controls for R1 portrait calibration and direction.
+# Note: "spread" is the composed effective lateral mouth-corner spread output
+# formed from Channel A (120 Hz cancellable phonetic `spread_phonetic`) and
+# Channel B (30 Hz persistent affect `spread_affect`) under seal-over-jaw
+# closed-lip smile arbitration.
 ORAL_CONTROL_NAMES: tuple[str, ...] = (
     "jaw",          # vertical mandibular opening (/a/)
     "seal",         # active bilabial closure (/m/, /p/, /b/)
-    "spread",       # lateral mouth corner stretch (/i/, smile width)
+    "spread",       # composed effective lateral mouth corner stretch (/i/ + smile width)
     "round",        # lip protrusion and horizontal narrowing (/u/, "oo")
     "labiodental",  # lower-lip to upper-teeth contact (/f/, /v/)
     "cheek",        # subtle zygomatic cheek lift / suppressed smile
+)
+
+# Split-coupled spread sub-channels (Channel A phonetic vs Channel B affect).
+SPLIT_SPREAD_CHANNELS: tuple[str, str] = (
+    "spread_phonetic",  # Channel A (120 Hz): cancellable phonetic /i, e, s/ spread
+    "spread_affect",    # Channel B (30 Hz): persistent smile/affect width across interrupts
 )
 
 UPPER_FACE_CONTROL_NAMES: tuple[str, ...] = (
@@ -112,8 +122,8 @@ class PoseBounds:
     yaw_max: float = 12.0
     pitch_min: float = -7.0
     pitch_max: float = 7.0
-    roll_min: float = -5.0
-    roll_max: float = 5.0
+    roll_min: float = -14.0
+    roll_max: float = 14.0
 
     def clamp(self, yaw: float, pitch: float, roll: float) -> tuple[float, float, float]:
         return (
@@ -157,6 +167,8 @@ class ControlState:
     turn: int = 0
     frame_id: int = 0
     label: str = ""
+    spread_phonetic: float | None = None
+    spread_affect: float | None = None
 
     def control_array(self) -> np.ndarray:
         return np.array([float(self.controls.get(k, 0.0)) for k in ALL_CONTROL_NAMES], dtype=np.float32)
@@ -175,18 +187,71 @@ class ControlState:
             turn=self.turn,
             frame_id=self.frame_id,
             label=self.label,
+            spread_phonetic=self.spread_phonetic,
+            spread_affect=self.spread_affect,
         )
+
+
+def arbitrate_split_oral_controls(
+    *,
+    jaw_phonetic: float,
+    seal: float,
+    round_phonetic: float,
+    labiodental: float,
+    spread_phonetic: float,
+    spread_affect: float,
+    cheek: float,
+    rest_seal_level: float = 0.22,
+    spread_bounds: tuple[float, float] = (-0.6, 1.0),
+) -> tuple[float, float, float]:
+    """Compose split phonetic (Ch. A) and affective (Ch. B) oral channels with seal-over-jaw arbitration.
+
+    Returns `(jaw_eff, spread_eff, cheek_eff)`:
+    - `seal` dominates `jaw`: `jaw_eff = jaw_phonetic * (1 - closure_strength)`.
+    - Closed-lip smile survives interruption: `spread_phonetic` is suppressed by active
+      lip closure (`1 - 0.70 * closure_strength`), whereas `spread_affect` retains warm
+      corner width across resting closed lips (`1 - 0.45 * closure_strength`) and `cheek`
+      is only attenuated by active bilabial compression above `rest_seal_level`.
+    - Rounded lips (`/u/`) oppose lateral spread (`-0.55 * round_phonetic`).
+    """
+    seal_c = float(np.clip(seal, 0.0, 1.0))
+    labio_c = float(np.clip(labiodental, 0.0, 1.0))
+    closure_strength = float(np.clip(max(seal_c, 0.85 * labio_c), 0.0, 1.0))
+    jaw_eff = float(jaw_phonetic) * (1.0 - closure_strength)
+
+    # Resting closed lips (seal <= rest_seal_level) preserve closed-lip smile cheek lift;
+    # active bilabial compression (seal -> 1.0) suppresses cheek leakage.
+    excess_denom = max(1e-6, 1.0 - float(np.clip(rest_seal_level, 0.0, 0.9)))
+    active_closure = float(np.clip((closure_strength - rest_seal_level) / excess_denom, 0.0, 1.0))
+    cheek_eff = float(cheek) * (1.0 - 0.85 * active_closure)
+
+    rnd = max(0.0, float(round_phonetic))
+    raw_spread = (
+        float(spread_phonetic) * (1.0 - 0.70 * closure_strength)
+        + float(spread_affect) * (1.0 - 0.45 * closure_strength)
+        - 0.55 * rnd
+    )
+    spread_eff = float(np.clip(raw_spread, float(spread_bounds[0]), float(spread_bounds[1])))
+    return jaw_eff, spread_eff, cheek_eff
 
 
 def enforce_control_priorities(
     controls: Mapping[str, float],
     control_bounds: Mapping[str, tuple[float, float]] | None = None,
     max_gaze_travel: float = 0.85,
+    *,
+    spread_phonetic: float | None = None,
+    spread_affect: float | None = None,
+    rest_seal_level: float = 0.22,
 ) -> dict[str, float]:
     """Enforce V3 acting priorities and per-control bounds.
 
-    Invariants from V3_ONE_AVATAR_PLAN.md §2.3:
-    - Lip closure and oral geometry outrank smile/cheek offsets.
+    Invariants from V3_ONE_AVATAR_PLAN.md §2.3 & SPIS-Duplex v2:
+    - Lip closure and oral geometry outrank jaw opening.
+    - When `spread_phonetic` (Ch. A) and `spread_affect` (Ch. B) are provided,
+      explicit seal-over-jaw closed-lip smile arbitration preserves affective smiles
+      across interruptions while cancelling phonetic spread cleanly.
+    - When called in legacy single-`spread` mode, maintains strict R1 damping.
     - Blink outranks gaze (as eyelids close, eye gaze attenuates cleanly).
     - Gaze magnitude is radially bounded.
     - All controls respect calibrated safe ranges.
@@ -199,22 +264,43 @@ def enforce_control_priorities(
             lo, hi = control_bounds.get(k, (-1.0, 1.0))
             out[k] = float(np.clip(out[k], lo, hi))
 
-    # Priority 1: Lip closure (seal) and labiodental contact suppress jaw opening and smile/cheek leakage.
-    seal = max(0.0, out["seal"])
-    labio = max(0.0, out["labiodental"])
-    closure_strength = float(np.clip(max(seal, 0.85 * labio), 0.0, 1.0))
-    if closure_strength > 0.0:
-        out["jaw"] *= (1.0 - closure_strength)
-        # Keep oral seal dominant over cheek/spread smile offsets.
-        smile_damp = 1.0 - 0.85 * closure_strength
-        out["cheek"] *= smile_damp
-        if out["spread"] > 0.0:
-            out["spread"] *= smile_damp
+    # Priority 1: Lip closure (seal) and labiodental contact suppress jaw opening.
+    if spread_phonetic is not None and spread_affect is not None:
+        spread_bounds = (
+            control_bounds.get("spread", (-0.6, 1.0))
+            if control_bounds is not None
+            else (-0.6, 1.0)
+        )
+        jaw_eff, spread_eff, cheek_eff = arbitrate_split_oral_controls(
+            jaw_phonetic=out["jaw"],
+            seal=out["seal"],
+            round_phonetic=out["round"],
+            labiodental=out["labiodental"],
+            spread_phonetic=float(spread_phonetic),
+            spread_affect=float(spread_affect),
+            cheek=out["cheek"],
+            rest_seal_level=rest_seal_level,
+            spread_bounds=spread_bounds,
+        )
+        out["jaw"] = jaw_eff
+        out["spread"] = spread_eff
+        out["cheek"] = cheek_eff
+    else:
+        seal = max(0.0, out["seal"])
+        labio = max(0.0, out["labiodental"])
+        closure_strength = float(np.clip(max(seal, 0.85 * labio), 0.0, 1.0))
+        if closure_strength > 0.0:
+            out["jaw"] *= (1.0 - closure_strength)
+            # Keep oral seal dominant over cheek/spread smile offsets.
+            smile_damp = 1.0 - 0.85 * closure_strength
+            out["cheek"] *= smile_damp
+            if out["spread"] > 0.0:
+                out["spread"] *= smile_damp
 
-    # Rounded lips (/u/) also oppose wide lateral spread.
-    rnd = max(0.0, out["round"])
-    if rnd > 0.0 and out["spread"] > 0.0:
-        out["spread"] *= max(0.0, 1.0 - 0.9 * rnd)
+        # Rounded lips (/u/) also oppose wide lateral spread.
+        rnd = max(0.0, out["round"])
+        if rnd > 0.0 and out["spread"] > 0.0:
+            out["spread"] *= max(0.0, 1.0 - 0.9 * rnd)
 
     # Priority 2: Blink outranks gaze.
     blink_max = float(np.clip(max(out["blink_l"], out["blink_r"]), 0.0, 1.0))

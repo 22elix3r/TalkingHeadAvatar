@@ -94,6 +94,7 @@ class OcularStepOutput:
     eye_lead_yaw_deg: float
     eye_lead_pitch_deg: float
     lid_phase: str
+    blink_phase: float
     gaze_phase: str
     fixation_camera_m: tuple[float, float, float]
     version_yaw_rad: float
@@ -177,6 +178,58 @@ class BinocularOcularEngine:
         self._blink_dwell_s = float(cfg.blink_closed_dwell_s * rng.uniform(0.70, 1.25))
         self._blink_reopen_s = float(cfg.blink_reopen_s * rng.uniform(0.88, 1.18))
         self._time_since_blink_s = 0.0
+
+    def force_blink_phase(self, phase: float) -> None:
+        """Deterministically place an active blink at normalized cycle phase in (0, 1).
+
+        Used for reproducible mid-blink interruption verification (`DUPLEX E3`, e.g., `phase=0.35`).
+        `phase in (0, 0.5]` sits on the closing stroke / peak; `(0.5, 1.0)` on reopening.
+        """
+        p = _clamp(float(phase), 0.05, 0.95)
+        cfg = self._cfg
+        self._blink_close_s = float(cfg.blink_close_s)
+        self._blink_dwell_s = float(cfg.blink_closed_dwell_s)
+        self._blink_reopen_s = float(cfg.blink_reopen_s)
+        self._blink_peak = 0.97
+        self._blink_asym = 0.0
+        self._blink_start_l = 0.0
+        self._blink_start_r = 0.0
+        self._time_since_blink_s = 0.0
+        if p <= 0.45:
+            u = p / 0.45
+            self._lid_phase = "closing"
+            self._lid_phase_elapsed_s = u * self._blink_close_s
+            w = _ease_cosine(u)
+            self._blink_l = w * self._blink_peak
+            self._blink_r = w * self._blink_peak
+        elif p <= 0.55:
+            u = (p - 0.45) / 0.10
+            self._lid_phase = "closed"
+            self._lid_phase_elapsed_s = u * self._blink_dwell_s
+            self._blink_l = self._blink_peak
+            self._blink_r = self._blink_peak
+        else:
+            u = (p - 0.55) / 0.45
+            self._lid_phase = "reopening"
+            self._lid_phase_elapsed_s = u * self._blink_reopen_s
+            self._blink_start_l = self._blink_peak
+            self._blink_start_r = self._blink_peak
+            w = _ease_cosine(u)
+            self._blink_l = self._blink_peak * (1.0 - w)
+            self._blink_r = self._blink_peak * (1.0 - w)
+
+    def current_blink_phase(self) -> float:
+        """Normalized blink progress in [0.0, 1.0]: 0.0 open/idle, 0.45 peak close, 1.0 completed."""
+        if self._lid_phase == "open":
+            return 1.0 if self._time_since_blink_s <= 0.5 else 0.0
+        if self._lid_phase == "closing":
+            u = _clamp(self._lid_phase_elapsed_s / max(1e-3, self._blink_close_s), 0.0, 1.0)
+            return float(0.45 * u)
+        if self._lid_phase == "closed":
+            u = _clamp(self._lid_phase_elapsed_s / max(1e-3, self._blink_dwell_s), 0.0, 1.0)
+            return float(0.45 + 0.10 * u)
+        u = _clamp(self._lid_phase_elapsed_s / max(1e-3, self._blink_reopen_s), 0.0, 1.0)
+        return float(0.55 + 0.45 * u)
 
     def _start_saccade(self, tx: float, ty: float, tz: float) -> None:
         dist = max(0.35, tz)
@@ -487,6 +540,7 @@ class BinocularOcularEngine:
             eye_lead_yaw_deg=float(lead_yaw_deg),
             eye_lead_pitch_deg=float(lead_pitch_deg),
             lid_phase=self._lid_phase,
+            blink_phase=self.current_blink_phase(),
             gaze_phase=self._gaze_phase,
             fixation_camera_m=(float(self._fix_cam_x), float(self._fix_cam_y), float(self._fix_cam_z)),
             version_yaw_rad=float(version_yaw),

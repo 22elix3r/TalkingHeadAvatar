@@ -19,7 +19,7 @@ from typing import Any
 import numpy as np
 
 from .articulation import step_critically_damped
-from .contracts import AcousticEvidence, MotionConfig, TICK_DT_S
+from .contracts import AcousticEvidence, AffectState, MotionConfig, TICK_DT_S
 
 
 def _clamp(x: float, lo: float, hi: float) -> float:
@@ -40,7 +40,7 @@ def _step_ou(val: float, mean: float, tau_s: float, sigma: float, dt_s: float, r
 
 @dataclass(frozen=True)
 class BehaviorStepOutput:
-    """Per-tick upper-face prosody, smooth head pose, and continuous breathing output."""
+    """Per-tick upper-face prosody, persistent Channel B affect, smooth head pose, and breathing."""
 
     yaw_deg: float
     pitch_deg: float
@@ -48,6 +48,7 @@ class BehaviorStepOutput:
     brow_raise: float
     brow_furrow: float
     cheek: float
+    spread_affect: float
     breath_phase_rad: float
     breath_amplitude: float
     phrase_pause: bool
@@ -82,13 +83,21 @@ class ProsodyAndPostureEngine:
         self._breath_amp: float = 1.0
         self._breath_amp_ou: float = 1.0
 
-        # Upper-face physical states — preserved across interrupt()!
+        # Upper-face & Channel B persistent affect states — preserved across interrupt()!
         self._brow_raise: float = 0.0
         self._brow_raise_vel: float = 0.0
         self._brow_furrow: float = 0.0
         self._brow_furrow_vel: float = 0.0
         self._cheek: float = 0.03
         self._cheek_vel: float = 0.0
+        self._spread_affect: float = float(config.rest_spread_level)
+        self._spread_affect_vel: float = 0.0
+
+        # Optional externally supplied conversational affect envelope (e.g. from duplex state S_t).
+        self._ext_cheek_target: float | None = None
+        self._ext_spread_affect_target: float | None = None
+        self._ext_brow_raise_target: float | None = None
+        self._affect_decay_remaining_s: float = 0.0
 
         # Ambient idle warmth (irregular, restrained, never periodic).
         self._idle_warmth_active: bool = False
@@ -118,8 +127,32 @@ class ProsodyAndPostureEngine:
     def head_pose_deg(self) -> tuple[float, float, float]:
         return (self._yaw, self._pitch, self._roll)
 
+    def set_affect(self, affect: AffectState | None) -> None:
+        """Set or clear persistent Channel B affect targets (cheek, spread_affect, brow_raise)."""
+        if affect is None:
+            self._ext_cheek_target = None
+            self._ext_spread_affect_target = None
+            self._ext_brow_raise_target = None
+            return
+        self._ext_cheek_target = (
+            None
+            if affect.cheek is None
+            else _clamp(float(affect.cheek), 0.0, self._cfg.max_affect_cheek)
+        )
+        self._ext_spread_affect_target = (
+            None
+            if affect.spread_affect is None
+            else _clamp(float(affect.spread_affect), -0.35, self._cfg.max_affect_spread)
+        )
+        self._ext_brow_raise_target = (
+            None
+            if affect.brow_raise is None
+            else _clamp(float(affect.brow_raise), -0.25, self._cfg.max_brow_raise)
+        )
+        self._affect_decay_remaining_s = 0.0
+
     def on_interrupt(self, rng: np.random.Generator) -> None:
-        """Clear speech-coupled prosodic emphasis while preserving physical pose, velocity, and breath."""
+        """Clear speech-coupled prosodic emphasis while preserving physical pose, smile inertia, and breath."""
         self._in_phrase = False
         self._quiet_elapsed_s = 1.0
         self._speech_elapsed_s = 0.0
@@ -132,13 +165,20 @@ class ProsodyAndPostureEngine:
         self._accent_pitch_deg = 0.0
         self._accent_roll_deg = 0.0
 
+        # Release any active speaking affect target cleanly so Channel B cheek and
+        # spread_affect decay naturally over 280–450 ms instead of snapping blank.
+        self._ext_cheek_target = None
+        self._ext_spread_affect_target = None
+        self._ext_brow_raise_target = None
+        self._affect_decay_remaining_s = 0.70
+
         # Smoothly re-orient postural anchor toward attentive listening without jumping current pose.
         self._anchor_yaw = float(rng.uniform(-1.1, 1.1))
         self._anchor_pitch = float(rng.uniform(-0.8, 0.3))
         self._anchor_roll = float(rng.uniform(-0.7, 0.7))
         self._anchor_dwell_s = float(rng.uniform(2.0, 4.2))
         self._orient_remaining_s = 0.42
-        self._orient_brow_lift = 0.12
+        self._orient_brow_lift = 0.16
 
     def snapshot_state(self) -> dict[str, Any]:
         return {
@@ -165,6 +205,12 @@ class ProsodyAndPostureEngine:
             "brow_furrow_vel": self._brow_furrow_vel,
             "cheek": self._cheek,
             "cheek_vel": self._cheek_vel,
+            "spread_affect": self._spread_affect,
+            "spread_affect_vel": self._spread_affect_vel,
+            "ext_cheek_target": self._ext_cheek_target,
+            "ext_spread_affect_target": self._ext_spread_affect_target,
+            "ext_brow_raise_target": self._ext_brow_raise_target,
+            "affect_decay_remaining_s": self._affect_decay_remaining_s,
             "idle_warmth_active": self._idle_warmth_active,
             "idle_warmth_level": self._idle_warmth_level,
             "idle_warmth_timer_s": self._idle_warmth_timer_s,
@@ -209,6 +255,15 @@ class ProsodyAndPostureEngine:
         self._brow_furrow_vel = float(state["brow_furrow_vel"])
         self._cheek = float(state["cheek"])
         self._cheek_vel = float(state["cheek_vel"])
+        self._spread_affect = float(state["spread_affect"])
+        self._spread_affect_vel = float(state["spread_affect_vel"])
+        ec = state["ext_cheek_target"]
+        es = state["ext_spread_affect_target"]
+        eb = state["ext_brow_raise_target"]
+        self._ext_cheek_target = None if ec is None else float(ec)
+        self._ext_spread_affect_target = None if es is None else float(es)
+        self._ext_brow_raise_target = None if eb is None else float(eb)
+        self._affect_decay_remaining_s = float(state["affect_decay_remaining_s"])
         self._idle_warmth_active = bool(state["idle_warmth_active"])
         self._idle_warmth_level = float(state["idle_warmth_level"])
         self._idle_warmth_timer_s = float(state["idle_warmth_timer_s"])
@@ -332,18 +387,43 @@ class ProsodyAndPostureEngine:
                 self._idle_warmth_timer_s = float(rng.uniform(1.6, 3.2))
 
         orient_brow = self._orient_brow_lift if self._orient_remaining_s > 0.0 else 0.0
+        ext_brow = 0.0 if self._ext_brow_raise_target is None else self._ext_brow_raise_target
         tgt_brow_raise = _clamp(
-            self._ou_brow + self._accent_brow_raise + orient_brow,
+            self._ou_brow + self._accent_brow_raise + orient_brow + ext_brow,
             -0.25,
             cfg.max_brow_raise,
         )
         tgt_brow_furrow = _clamp(self._accent_brow_furrow, 0.0, cfg.max_brow_furrow)
 
-        # Cheek warmth: subtle ambient presence during listening, richer coupled lift during speech,
-        # attenuated when lips are actively sealed (respects R1 identity coupling).
+        # Channel B persistent affect (cheek warmth & spread_affect):
+        # - Autonomous prosody stays within restrained defaults (max_cheek=0.30, spread_affect=rest).
+        # - Explicit conversational affect envelopes (e.g. broad smile cheek=0.65, spread_affect=0.50)
+        #   drive smoothly up to max_affect_cheek / max_affect_spread and decay gracefully over
+        #   280–450 ms (`affect_smile_decay_tau_s`) after interrupt() without snapping blank.
+        self._affect_decay_remaining_s = max(0.0, self._affect_decay_remaining_s - dt)
         base_cheek = (0.025 + self._idle_warmth_level) if listening else 0.05
         seal_damp = 1.0 - 0.65 * _clamp((seal_level - 0.25) / 0.65, 0.0, 1.0)
-        tgt_cheek = _clamp((base_cheek + self._accent_cheek) * seal_damp, 0.0, cfg.max_cheek)
+        auto_cheek = _clamp((base_cheek + self._accent_cheek) * seal_damp, 0.0, cfg.max_cheek)
+        if self._ext_cheek_target is not None:
+            tgt_cheek = _clamp(max(auto_cheek, self._ext_cheek_target * seal_damp), 0.0, cfg.max_affect_cheek)
+        else:
+            tgt_cheek = auto_cheek
+
+        if self._ext_spread_affect_target is not None:
+            tgt_spread_affect = _clamp(self._ext_spread_affect_target, -0.35, cfg.max_affect_spread)
+        else:
+            tgt_spread_affect = float(cfg.rest_spread_level)
+
+        tau_affect_cheek = (
+            cfg.affect_smile_decay_tau_s
+            if (self._affect_decay_remaining_s > 0.0 and tgt_cheek < self._cheek)
+            else (cfg.affect_attack_tau_s if self._ext_cheek_target is not None else 0.20)
+        )
+        tau_affect_spread = (
+            cfg.affect_smile_decay_tau_s
+            if (self._affect_decay_remaining_s > 0.0 or tgt_spread_affect < self._spread_affect)
+            else cfg.affect_attack_tau_s
+        )
 
         self._brow_raise, self._brow_raise_vel = step_critically_damped(
             self._brow_raise, self._brow_raise_vel, tgt_brow_raise, 0.16, dt
@@ -352,8 +432,13 @@ class ProsodyAndPostureEngine:
             self._brow_furrow, self._brow_furrow_vel, tgt_brow_furrow, 0.18, dt
         )
         self._cheek, self._cheek_vel = step_critically_damped(
-            self._cheek, self._cheek_vel, tgt_cheek, 0.20, dt
+            self._cheek, self._cheek_vel, tgt_cheek, tau_affect_cheek, dt
         )
+        self._spread_affect, self._spread_affect_vel = step_critically_damped(
+            self._spread_affect, self._spread_affect_vel, tgt_spread_affect, tau_affect_spread, dt
+        )
+        self._cheek = _clamp(self._cheek, 0.0, cfg.max_affect_cheek)
+        self._spread_affect = _clamp(self._spread_affect, -0.35, cfg.max_affect_spread)
 
         # ---- 4. Non-periodic posture drift + eye-led head + smooth neck physics ----
         self._anchor_dwell_s -= dt
@@ -411,6 +496,7 @@ class ProsodyAndPostureEngine:
             brow_raise=float(self._brow_raise),
             brow_furrow=float(self._brow_furrow),
             cheek=float(self._cheek),
+            spread_affect=float(self._spread_affect),
             breath_phase_rad=float(self._breath_phase_rad),
             breath_amplitude=float(self._breath_amp),
             phrase_pause=phrase_pause,

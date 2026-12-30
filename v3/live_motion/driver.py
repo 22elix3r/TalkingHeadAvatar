@@ -40,6 +40,7 @@ from .contracts import (
     TICK_DT_S,
     TICK_SAMPLES,
     AcousticEvidence,
+    AffectState,
     DriverCapabilities,
     LiveMotionError,
     MotionConfig,
@@ -120,10 +121,15 @@ class Motion:
             labio_attack_tau_s=base.labio_attack_tau_s,
             labio_release_tau_s=base.labio_release_tau_s,
             interrupt_settle_tau_s=base.interrupt_settle_tau_s,
+            interrupt_jaw_max_vel_per_s=base.interrupt_jaw_max_vel_per_s,
             max_brow_raise=base.max_brow_raise,
             max_brow_furrow=base.max_brow_furrow,
             max_cheek=base.max_cheek,
             rest_cheek_max=base.rest_cheek_max,
+            max_affect_cheek=base.max_affect_cheek,
+            max_affect_spread=base.max_affect_spread,
+            affect_attack_tau_s=base.affect_attack_tau_s,
+            affect_smile_decay_tau_s=base.affect_smile_decay_tau_s,
             accent_refractory_min_s=base.accent_refractory_min_s,
             accent_refractory_max_s=base.accent_refractory_max_s,
             ipd_m=base.ipd_m,
@@ -195,6 +201,7 @@ class Motion:
             return None
         return {
             "lid_phase": out.lid_phase,
+            "blink_phase": out.blink_phase,
             "gaze_phase": out.gaze_phase,
             "fixation_camera_m": out.fixation_camera_m,
             "version_yaw_rad": out.version_yaw_rad,
@@ -203,6 +210,14 @@ class Motion:
             "left_gaze_yaw_rad": out.left_gaze_yaw_rad,
             "right_gaze_yaw_rad": out.right_gaze_yaw_rad,
         }
+
+    def set_affect(self, affect: AffectState | None) -> None:
+        """Set or clear persistent Channel B affect targets (survives phonetic interrupts)."""
+        self._behavior.set_affect(affect)
+
+    def force_blink_phase(self, phase: float) -> None:
+        """Deterministically place an active blink at cycle phase in (0, 1) (e.g. 0.35)."""
+        self._ocular.force_blink_phase(phase)
 
     @staticmethod
     def capabilities() -> DriverCapabilities:
@@ -313,8 +328,17 @@ class Motion:
             )
         return pts_i
 
-    def step(self, *, pts: int, pcm: bytes, listening: bool) -> ControlState:
+    def step(
+        self,
+        *,
+        pts: int,
+        pcm: bytes,
+        listening: bool,
+        affect: AffectState | None = None,
+    ) -> ControlState:
         """Advance causal motion state by one 1,600-sample (33.33 ms) tick and return ControlState."""
+        if affect is not None:
+            self._behavior.set_affect(affect)
         if not isinstance(listening, bool):
             raise LiveMotionError(f"listening must be a bool, got {type(listening).__name__}")
         if not isinstance(pcm, (bytes, bytearray, memoryview)):
@@ -365,11 +389,12 @@ class Motion:
             rng=self._rng,
         )
 
-        # 5. Assemble full 13-channel control vector and enforce V3 bounds, priorities & limits.
+        # 5. Assemble full 13-channel control vector with split phonetic/affect spread
+        #    and enforce V3 bounds, seal-over-jaw closed-lip smile arbitration & limits.
         raw_controls: dict[str, float] = {
             "jaw": oral["jaw"],
             "seal": oral["seal"],
-            "spread": oral["spread"],
+            "spread": oral["spread_phonetic"] + beh.spread_affect,
             "round": oral["round"],
             "labiodental": oral["labiodental"],
             "cheek": beh.cheek,
@@ -404,6 +429,8 @@ class Motion:
             turn=self._turn,
             frame_id=pts_i // TICK_SAMPLES,
             label=label,
+            spread_phonetic=oral["spread_phonetic"],
+            spread_affect=beh.spread_affect,
         )
         governed = self._governor.step(candidate)
         self._continuous_tick += 1

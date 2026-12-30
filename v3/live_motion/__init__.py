@@ -13,6 +13,7 @@ from .contracts import (
     TICK_BYTES,
     TICK_SAMPLES,
     AcousticEvidence,
+    AffectState,
     DriverCapabilities,
     LiveMotionError,
     MotionConfig,
@@ -22,6 +23,7 @@ from .driver import Motion
 
 __all__ = [
     "AcousticEvidence",
+    "AffectState",
     "DEFAULT_CONTROL_BOUNDS",
     "DRIVER_CAPABILITIES",
     "DriverCapabilities",

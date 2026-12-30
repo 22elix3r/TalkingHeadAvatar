@@ -22,7 +22,15 @@ import threading
 import time
 from typing import Any
 
-from v3.live_session.clock import BoundedLatencyTracker, EpochPacer, pts_for_tick
+from v3.live_session.clock import (
+    BoundedLatencyTracker,
+    CAPTURE_SAMPLE_RATE_HZ,
+    ClockMapping,
+    ClockMappingEstimator,
+    EpochPacer,
+    pts_for_tick,
+    sample_offset_ns,
+)
 from v3.live_session.contracts import (
     BYTES_PER_SAMPLE,
     BYTES_PER_TICK,
@@ -154,10 +162,17 @@ class Session:
         self._last_error_record: ErrorRecord | None = None
         self._last_underrun_record: UnderrunRecord | None = None
 
-        # Pacer and telemetry counters.
+        # Pacer (with browser AudioWorklet drift servo) and separate capture ClockMapping.
         self._pacer = EpochPacer(
             tick_period_s=self._config.tick_period_s,
             max_catchup_ticks=self._config.max_catchup_ticks,
+            enable_drift_servo=self._config.enable_drift_servo,
+            target_lead_samples=self._config.drift_servo_target_lead_samples,
+            max_drift_ppm=self._config.drift_servo_max_ppm,
+        )
+        self._capture_clock_estimator = ClockMappingEstimator(
+            source_clock_id="capture-mic-16k",
+            target_clock_id="host-monotonic",
         )
         self._motion_latency = BoundedLatencyTracker()
         self._render_latency = BoundedLatencyTracker()
@@ -230,6 +245,33 @@ class Session:
     def last_error(self) -> ErrorRecord | None:
         with self._state_lock:
             return self._last_error_record
+
+    @property
+    def playout_clock_mapping(self) -> ClockMapping:
+        with self._state_lock:
+            return self._pacer.playout_clock_mapping
+
+    @property
+    def capture_clock_mapping(self) -> ClockMapping:
+        with self._state_lock:
+            return self._capture_clock_estimator.mapping
+
+    def update_capture_clock(
+        self,
+        *,
+        capture_sample: int,
+        capture_rate_hz: int = CAPTURE_SAMPLE_RATE_HZ,
+        host_monotonic_ns: int | None = None,
+    ) -> ClockMapping:
+        """Update the separate caller-mic capture ClockMapping independently of playout."""
+        if not _is_exact_int(capture_sample) or capture_sample < 0:
+            raise ValueError(f"capture_sample must be a non-negative int, got {capture_sample!r}")
+        if not _is_exact_int(capture_rate_hz) or capture_rate_hz <= 0:
+            raise ValueError(f"capture_rate_hz must be a positive int, got {capture_rate_hz!r}")
+        t_ns = time.monotonic_ns() if host_monotonic_ns is None else int(host_monotonic_ns)
+        src_ns = sample_offset_ns(capture_sample, capture_rate_hz)
+        with self._state_lock:
+            return self._capture_clock_estimator.update(source_ns=src_ns, target_ns=t_ns)
 
     # ------------------------------------------------------------------
     # Public lifecycle and control methods (docs/v3/LIVE_SLICE.md)
@@ -312,8 +354,22 @@ class Session:
         """Interrupt active speech/queues, rewind motion to last acked state, and listen."""
         return self._transition_epoch(mode="listening", text=None)
 
-    def ack(self, *, epoch: int, pts: int) -> None:
-        """Record presentation acknowledgment for the tick starting at `pts` in `epoch`."""
+    def ack(
+        self,
+        *,
+        epoch: int,
+        pts: int,
+        played_sample: int | None = None,
+        queued_samples: int | None = None,
+        clock_drift_ppm: float | None = None,
+        ack_monotonic_ns: int | None = None,
+    ) -> None:
+        """Record presentation acknowledgment for the tick starting at `pts` in `epoch`.
+
+        When browser AudioWorklet `played_sample` / `queued_samples` feedback is supplied
+        (or inferred from `pts + SAMPLES_PER_TICK`), updates the playout drift servo so host
+        production locks to the audio DAC crystal while keeping exact 1,600 samples/tick.
+        """
         if not _is_exact_int(epoch) or epoch < 0:
             raise ValueError(f"epoch must be a non-negative int, got {epoch!r}")
         if not _is_exact_int(pts) or pts < 0:
@@ -322,6 +378,10 @@ class Session:
             raise ValueError(
                 f"ack pts must be a multiple of {SAMPLES_PER_TICK}, got {pts}"
             )
+        if played_sample is not None and (not _is_exact_int(played_sample) or played_sample < 0):
+            raise ValueError(f"played_sample must be a non-negative int, got {played_sample!r}")
+        if queued_samples is not None and (not _is_exact_int(queued_samples) or queued_samples < 0):
+            raise ValueError(f"queued_samples must be a non-negative int, got {queued_samples!r}")
 
         events_to_notify: list[dict[str, Any]] = []
         with self._state_lock:
@@ -393,6 +453,25 @@ class Session:
                     self._last_acked_pts_in_epoch = pts
                     self._acked_ticks_in_epoch = tick_index + 1
 
+                    ack_now_ns = (
+                        time.monotonic_ns()
+                        if ack_monotonic_ns is None
+                        else int(ack_monotonic_ns)
+                    )
+                    effective_played = (
+                        pts + SAMPLES_PER_TICK
+                        if played_sample is None
+                        else int(played_sample)
+                    )
+                    produced_samples = self._produced_ticks_in_epoch * SAMPLES_PER_TICK
+                    servo_rate_ppm = self._pacer.observe_playout_ack(
+                        ack_monotonic_ns=ack_now_ns,
+                        played_sample=effective_played,
+                        produced_samples=produced_samples,
+                        queued_samples=queued_samples,
+                        reported_drift_ppm=clock_drift_ppm,
+                    )
+
                     # Update rewind anchor to exact acknowledged snapshot and prune older entries.
                     snap = self._epoch_snapshots.get((epoch, pts))
                     if snap is not None:
@@ -411,13 +490,16 @@ class Session:
                             turn=self._active_turn,
                             epoch=epoch,
                             outcome="ok",
+                            monotonic_ns=ack_now_ns,
                             media_pts=pts,
-                            presented_sample=pts + SAMPLES_PER_TICK,
+                            presented_sample=effective_played,
                             metadata={
                                 "unacked_ticks": max(
                                     0,
                                     self._produced_ticks_in_epoch - self._acked_ticks_in_epoch,
                                 ),
+                                "servo_rate_adjust_ppm": round(servo_rate_ppm, 3),
+                                "playout_drift_ppm": self._pacer.playout_clock_mapping.drift_ppm,
                             },
                         )
                     )
@@ -615,6 +697,9 @@ class Session:
                 last_underrun=self._last_underrun_record,
                 shutdown_duration_ns=self._shutdown_duration_ns,
                 shutdown_timed_out=self._shutdown_timed_out,
+                playout_clock_drift_ppm=self._pacer.playout_clock_mapping.drift_ppm,
+                capture_clock_drift_ppm=self._capture_clock_estimator.mapping.drift_ppm,
+                max_irreversible_sender_samples=self._config.max_irreversible_sender_samples,
             )
 
     # ------------------------------------------------------------------

@@ -43,11 +43,13 @@ class CausalArticulator:
         self._cfg = config
 
         # Physical articulator states (position, velocity) — preserved across interrupt()!
+        # Channel A (120 Hz): phonetic articulation (`spread_pos` is `spread_phonetic` only;
+        # affective smile width lives in Channel B `ProsodyAndPostureEngine`).
         self._jaw_pos: float = 0.0
         self._jaw_vel: float = 0.0
         self._seal_pos: float = float(config.rest_seal_level)
         self._seal_vel: float = 0.0
-        self._spread_pos: float = float(config.rest_spread_level)
+        self._spread_pos: float = 0.0
         self._spread_vel: float = 0.0
         self._round_pos: float = 0.0
         self._round_vel: float = 0.0
@@ -157,14 +159,18 @@ class CausalArticulator:
                 )
 
             if listening:
-                # Strictly silent oral targets during listening (zero lip chatter).
+                # Strictly silent phonetic oral targets during listening (zero lip chatter).
+                # Channel A cancels phonetic spread -> 0.0 while Channel B owns persistent smile width.
+                # Rest lip seal engages gently as the jaw finishes closing so mid-vowel
+                # interrupts never produce a sudden tick-0 jaw compression pop.
                 tgt_jaw = 0.0
                 tgt_round = 0.0
                 tgt_labio = 0.0
-                tgt_spread = cfg.rest_spread_level
-                tgt_seal = cfg.rest_seal_level
+                tgt_spread = 0.0
+                jaw_open_gate = _clamp(self._jaw_pos / 0.25, 0.0, 1.0)
+                tgt_seal = cfg.rest_seal_level * (1.0 - jaw_open_gate)
                 tau_jaw = cfg.interrupt_settle_tau_s if self._interrupt_settling else cfg.jaw_release_tau_s
-                tau_seal = cfg.interrupt_settle_tau_s if self._interrupt_settling else 0.065
+                tau_seal = 0.065
                 tau_round = cfg.interrupt_settle_tau_s if self._interrupt_settling else cfg.round_release_tau_s
                 tau_spread = cfg.interrupt_settle_tau_s if self._interrupt_settling else cfg.spread_release_tau_s
                 tau_labio = cfg.interrupt_settle_tau_s if self._interrupt_settling else cfg.labio_release_tau_s
@@ -195,8 +201,8 @@ class CausalArticulator:
                     * (1.0 - rest_blend)
                 )
 
-                # Coarticulated spread target: high for /i, e, ae/, gentle narrow spread on /s/,
-                # subtle narrowing (negative spread) during strong lip rounding (/u/).
+                # Coarticulated phonetic spread target (Channel A): high for /i, e, ae/,
+                # gentle narrow spread on /s/, subtle narrowing during strong rounding (/u/).
                 raw_spread = (
                     max(sf.vowel_spread, 0.75 * self._carry_spread) * cfg.max_spread_target
                     + 0.22 * sf.sibilant_fric * (1.0 - sf.vowel_spread)
@@ -204,7 +210,7 @@ class CausalArticulator:
                 tgt_spread = (
                     raw_spread * (1.0 - 0.85 * closure_gate) * (1.0 - 0.90 * (tgt_round / max(0.1, cfg.max_round_target)))
                     - 0.12 * (tgt_round / max(0.1, cfg.max_round_target))
-                ) * (1.0 - rest_blend) + cfg.rest_spread_level * rest_blend
+                ) * (1.0 - rest_blend)
 
                 # Jaw opening target: driven by spectral vowel openness (F1), with narrow
                 # articulation on sibilants (/s/ <= 0.13) and labiodentals (/f/ <= 0.10),
@@ -223,9 +229,20 @@ class CausalArticulator:
                 tau_round = cfg.round_attack_tau_s if tgt_round > self._round_pos else cfg.round_release_tau_s
                 tau_labio = cfg.labio_attack_tau_s if tgt_labio > self._labio_pos else cfg.labio_release_tau_s
 
+            prev_jaw = self._jaw_pos
             self._jaw_pos, self._jaw_vel = step_critically_damped(
                 self._jaw_pos, self._jaw_vel, tgt_jaw, tau_jaw, dt
             )
+            if self._interrupt_settling and listening:
+                # Cap mid-vowel interrupt jaw coast rate so per-frame |Δjaw| <= 0.12
+                # while still settling monotonically within ~160–200 ms.
+                max_drop = cfg.interrupt_jaw_max_vel_per_s * dt
+                if prev_jaw - self._jaw_pos > max_drop:
+                    self._jaw_pos = prev_jaw - max_drop
+                    self._jaw_vel = -cfg.interrupt_jaw_max_vel_per_s
+                elif self._jaw_pos > prev_jaw:
+                    self._jaw_pos = prev_jaw
+                    self._jaw_vel = min(0.0, self._jaw_vel)
             self._seal_pos, self._seal_vel = step_critically_damped(
                 self._seal_pos, self._seal_vel, tgt_seal, tau_seal, dt
             )
@@ -257,6 +274,9 @@ class CausalArticulator:
                 if self._labio_pos < 2e-3 and abs(self._labio_vel) < 0.05:
                     self._labio_pos = 0.0
                     self._labio_vel = 0.0
+                if abs(self._spread_pos) < 2e-3 and abs(self._spread_vel) < 0.05:
+                    self._spread_pos = 0.0
+                    self._spread_vel = 0.0
 
             if (
                 self._interrupt_settling
@@ -270,6 +290,7 @@ class CausalArticulator:
             "jaw": float(self._jaw_pos),
             "seal": float(self._seal_pos),
             "spread": float(self._spread_pos),
+            "spread_phonetic": float(self._spread_pos),
             "round": float(self._round_pos),
             "labiodental": float(self._labio_pos),
         }
