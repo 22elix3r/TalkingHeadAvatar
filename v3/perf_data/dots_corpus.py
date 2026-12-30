@@ -646,7 +646,7 @@ def synthesize_dots_corpus(
 ) -> dict[str, Any]:
     """Synthesize voice-locked `dots` train + held-out eval audio and align with HuBERT-CTC.
 
-    MUST be executed under `flock /home/elix3r/projects/TalkingHeadAvatar/v3/.gpu.lock`
+    MUST be executed under `flock v3/.gpu.lock`
     with `v3/.local/r2/.venv/bin/python` and `HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1`.
     """
     import os

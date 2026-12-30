@@ -5,7 +5,7 @@ Uses Python `llama_cpp` (`0.3.21`) exclusively:
   - Path 4A: `n_gpu_layers=0, n_threads=3`, pinned to 3 physical Zen 4 cores under
     simulated Core 0/1/5 background load (10 ms DSP/FFT + memory pressure).
   - Path 4B: `n_gpu_layers=-1` (NVIDIA CUDA `sm_89`), ALWAYS run under
-    `flock /home/elix3r/projects/TalkingHeadAvatar/v3/.gpu.lock`, measuring NVML VRAM
+    `flock v3/.gpu.lock`, measuring NVML VRAM
     delta, prefill, 6-token decode, steady tok/s, repair/memory accuracy (`S02–S13`),
     and co-load latency alongside a simulated 30 Hz ~5 ms CUDA render workload.
 
